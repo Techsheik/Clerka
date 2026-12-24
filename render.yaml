@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: clerka-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CLERKA_MODEL
+        value: gemini-3.5-flash-lite
+      - key: CLERKA_FALLBACK_MODEL
+        value: gemini-helium
+      - key: WHATSAPP_VERIFY_TOKEN
+        value: clerka_verify_2026
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: WHATSAPP_API_VERSION
+        value: v22.0
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
