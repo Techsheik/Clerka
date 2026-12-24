@@ -206,7 +206,7 @@ def run_phase3_tests() -> None:
         assert reply_zero is not None and reply_zero["kind"] == "cta"
         assert "Still Owing" in reply_zero["body"] and "₦60,000" in reply_zero["body"]
         assert reply_zero["button_text"] == "📩 Send Reminder"
-        assert reply_zero["url"] == f"https://clerka.ng/r/{debtors_after_undo[0].id}"
+        assert reply_zero["url"].startswith("https://wa.me/?text=")
         assert not ledger.is_message_processed("wamid.zero1")
         print("[PASS] 10. ₦0 guardrail returned native CTA button + clean /r/{id} link")
 

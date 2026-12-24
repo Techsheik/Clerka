@@ -169,9 +169,7 @@ def _execute_ledger_action(
                     language=entry.language,
                     include_inline_link=False,
                 )
-                reminder_url = build_short_reminder_link(
-                    debtor, is_hausa=is_hausa, public_base_url=public_base_url
-                )
+                reminder_url = build_debt_reminder_link(debtor, is_hausa=is_hausa)
                 return {
                     "kind": "cta",
                     "body": body,
@@ -201,9 +199,7 @@ def _execute_ledger_action(
                 language=entry.language,
                 include_inline_link=False,
             )
-            reminder_url = build_short_reminder_link(
-                only, is_hausa=is_hausa, public_base_url=public_base_url
-            )
+            reminder_url = build_debt_reminder_link(only, is_hausa=is_hausa)
             return {
                 "kind": "cta",
                 "body": body,
