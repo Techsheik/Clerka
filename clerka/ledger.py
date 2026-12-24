@@ -1,24 +1,53 @@
-"""Core Clerka Phase 3 bookkeeping operations: log, undo, daily summary, and debtor list."""
+"""Core Clerka bookkeeping, onboarding, plan gating, and admin management service."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
-from clerka.db import Debt, Transaction, User, init_db
+from clerka.db import (
+    DEFAULT_TRIAL_DAYS,
+    DEFAULT_TRIAL_LIMIT,
+    Debt,
+    Transaction,
+    User,
+    init_db,
+)
 from clerka.schema import LedgerEntry
 
 # Nigerian Standard Time (West Africa Time, UTC+1)
 WAT = timezone(timedelta(hours=1))
 
+PLAN_PRESETS: dict[str, dict] = {
+    "trial": {"status": "trial", "monthly_limit": DEFAULT_TRIAL_LIMIT, "days": DEFAULT_TRIAL_DAYS},
+    "pilot": {"status": "active", "monthly_limit": 1000, "days": 30},
+    "starter": {"status": "active", "monthly_limit": 150, "days": 30},
+    "pro": {"status": "active", "monthly_limit": 500, "days": 30},
+}
+
 
 def normalize_customer_key(name: str) -> str:
     """Normalize customer names so 'Malam Bala' and 'malam  bala' map to the same debtor."""
     return " ".join(name.strip().lower().split())
+
+
+def normalize_phone(phone: str) -> str:
+    """Keep digits only for WhatsApp phone numbers (e.g. +234 708... -> 234708...)."""
+    return "".join(ch for ch in phone.strip() if ch.isdigit())
+
+
+@dataclass
+class AccessDecision:
+    allowed: bool
+    reason: Optional[str] = None  # None | blocked | invite_only | expired | limit_reached
+    user: Optional[User] = None
+    logs_this_month: int = 0
+    monthly_limit: int = DEFAULT_TRIAL_LIMIT
 
 
 @dataclass
@@ -61,26 +90,173 @@ class DebtorItem:
 
 
 class ClerkaLedger:
-    """Persistent ledger service backed by SQLite locally or PostgreSQL (Supabase) in production."""
+    """Persistent ledger, onboarding, and access-gating service."""
 
     def __init__(self, database_url: Optional[str] = None) -> None:
         self.engine, self.session_factory = init_db(database_url)
 
-    def _get_or_create_user(self, session: Session, phone: str, language: Optional[str] = None) -> User:
+    def _month_start_utc(self) -> datetime:
+        now_wat = datetime.now(WAT)
+        return now_wat.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(
+            timezone.utc
+        )
+
+    def _count_logs_this_month(self, session: Session, user_phone: str) -> int:
+        month_start = self._month_start_utc()
+        rows = (
+            session.execute(
+                select(Transaction.created_at).where(
+                    Transaction.user_phone == user_phone,
+                    Transaction.is_cancelled == False,  # noqa: E712
+                )
+            )
+            .scalars()
+            .all()
+        )
+        count = 0
+        for dt in rows:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt >= month_start:
+                count += 1
+        return count
+
+    def _normalize_lang(self, language: Optional[str]) -> str:
+        if language == "en" or language == "pcm":
+            return "en"
+        if language == "mixed":
+            return "mixed"
+        return "ha"
+
+    def _get_or_create_user(
+        self,
+        session: Session,
+        phone: str,
+        language: Optional[str] = None,
+        owner_name: Optional[str] = None,
+        onboarding_step: str = "completed",
+    ) -> tuple[User, bool]:
+        """Return (user, created_new)."""
         user = session.get(User, phone)
         if user is None:
-            pref = "ha" if (language in ("ha", "mixed", None)) else "en"
-            user = User(phone_number=phone, preferred_language=pref)
+            pref = self._normalize_lang(language)
+            user = User(
+                phone_number=phone,
+                owner_name=owner_name.strip() if owner_name else None,
+                preferred_language=pref,
+                status="trial",
+                plan="trial",
+                monthly_limit=DEFAULT_TRIAL_LIMIT,
+                plan_expires_at=datetime.now(timezone.utc) + timedelta(days=DEFAULT_TRIAL_DAYS),
+                onboarding_step=onboarding_step,
+            )
             session.add(user)
             session.flush()
-        elif language in ("ha", "mixed", "en", "pcm"):
-            user.preferred_language = "ha" if language in ("ha", "mixed") else "en"
-        return user
+            return user, True
+
+        if owner_name and not user.owner_name:
+            user.owner_name = owner_name.strip()
+        if language in ("ha", "en", "pcm", "mixed"):
+            user.preferred_language = self._normalize_lang(language)
+        return user, False
+
+    def get_user(self, phone: str) -> Optional[User]:
+        with self.session_factory() as session:
+            return session.get(User, phone)
 
     def get_user_language(self, phone: str) -> str:
         with self.session_factory() as session:
             user = session.get(User, phone)
             return user.preferred_language if user else "ha"
+
+    def touch_user_onboarding(
+        self,
+        phone: str,
+        owner_name: Optional[str] = None,
+        language: Optional[str] = None,
+        ask_shop_name_if_new: bool = False,
+    ) -> tuple[User, bool]:
+        """Ensure user exists, capture WhatsApp profile name, and set onboarding step if needed."""
+        with self.session_factory() as session:
+            step = "awaiting_shop_name" if ask_shop_name_if_new else "completed"
+            user, created = self._get_or_create_user(
+                session,
+                phone,
+                language=language,
+                owner_name=owner_name,
+                onboarding_step=step,
+            )
+            if ask_shop_name_if_new and not user.shop_name:
+                user.onboarding_step = "awaiting_shop_name"
+            session.commit()
+            return user, created
+
+    def complete_shop_onboarding(
+        self, phone: str, shop_name: str, owner_name: Optional[str] = None
+    ) -> User:
+        """Save the trader's shop name and mark WhatsApp onboarding complete."""
+        with self.session_factory() as session:
+            user, _ = self._get_or_create_user(session, phone, owner_name=owner_name)
+            user.shop_name = shop_name.strip()[:120]
+            user.onboarding_step = "completed"
+            session.commit()
+            return user
+
+    def check_user_access(
+        self,
+        phone: str,
+        owner_name: Optional[str] = None,
+        check_monthly_limit: bool = False,
+    ) -> AccessDecision:
+        """Check whether a trader is authorized to use Clerka (trial/active/pilot vs blocked/expired)."""
+        invite_only = os.getenv("CLERKA_INVITE_ONLY", "false").strip().lower() == "true"
+
+        with self.session_factory() as session:
+            user = session.get(User, phone)
+            if user is None:
+                if invite_only:
+                    return AccessDecision(allowed=False, reason="invite_only")
+                user, _ = self._get_or_create_user(
+                    session, phone, owner_name=owner_name, onboarding_step="completed"
+                )
+                session.commit()
+            elif owner_name and not user.owner_name:
+                user.owner_name = owner_name.strip()
+                session.commit()
+
+            if user.status == "blocked":
+                return AccessDecision(allowed=False, reason="blocked", user=user)
+
+            now_utc = datetime.now(timezone.utc)
+            if user.status == "expired":
+                return AccessDecision(allowed=False, reason="expired", user=user)
+
+            if user.plan_expires_at is not None and user.plan != "pilot":
+                exp = user.plan_expires_at
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if now_utc > exp:
+                    user.status = "expired"
+                    session.commit()
+                    return AccessDecision(allowed=False, reason="expired", user=user)
+
+            logs_used = self._count_logs_this_month(session, phone)
+            limit = user.monthly_limit or DEFAULT_TRIAL_LIMIT
+            if check_monthly_limit and logs_used >= limit:
+                return AccessDecision(
+                    allowed=False,
+                    reason="limit_reached",
+                    user=user,
+                    logs_this_month=logs_used,
+                    monthly_limit=limit,
+                )
+
+            return AccessDecision(
+                allowed=True,
+                user=user,
+                logs_this_month=logs_used,
+                monthly_limit=limit,
+            )
 
     def is_message_processed(self, message_id: str) -> bool:
         with self.session_factory() as session:
@@ -117,7 +293,9 @@ class ClerkaLedger:
         session.flush()
         return debt.balance
 
-    def _today_utc_window(self, now_wat: Optional[datetime] = None) -> tuple[datetime, datetime, str]:
+    def _today_utc_window(
+        self, now_wat: Optional[datetime] = None
+    ) -> tuple[datetime, datetime, str]:
         current = now_wat or datetime.now(WAT)
         start_wat = current.replace(hour=0, minute=0, second=0, microsecond=0)
         end_wat = start_wat + timedelta(days=1)
@@ -145,6 +323,7 @@ class ClerkaLedger:
         user_phone: str,
         entry: LedgerEntry,
         whatsapp_message_id: Optional[str] = None,
+        owner_name: Optional[str] = None,
     ) -> RecordResult:
         """Persist a sale, expense, or debt_payment and update customer bashi atomically."""
         with self.session_factory() as session:
@@ -163,7 +342,11 @@ class ClerkaLedger:
                         already_processed=True,
                     )
 
-            self._get_or_create_user(session, user_phone, entry.language)
+            user, _ = self._get_or_create_user(
+                session, user_phone, language=entry.language, owner_name=owner_name
+            )
+            if user.onboarding_step == "awaiting_shop_name":
+                user.onboarding_step = "completed"
 
             tx = Transaction(
                 user_phone=user_phone,
@@ -303,71 +486,12 @@ class ClerkaLedger:
                 lang,
             )
 
-    def get_admin_stats(self) -> dict:
-        """Return active shop counts, monthly log usage, and total Naira volume tracked."""
-        now_wat = datetime.now(WAT)
-        month_start_utc = now_wat.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        ).astimezone(timezone.utc)
-
-        with self.session_factory() as session:
-            users = session.execute(select(User)).scalars().all()
-            active_txs = (
-                session.execute(
-                    select(Transaction).where(Transaction.is_cancelled == False)  # noqa: E712
-                )
-                .scalars()
-                .all()
-            )
-            active_debts = (
-                session.execute(select(Debt).where(Debt.balance > 0)).scalars().all()
-            )
-
-            per_shop: dict[str, dict] = {
-                u.phone_number: {
-                    "phone": u.phone_number,
-                    "language": u.preferred_language,
-                    "logs_this_month": 0,
-                    "total_logs": 0,
-                    "total_sales_naira": 0,
-                    "open_bashi_naira": 0,
-                }
-                for u in users
-            }
-
-            for tx in active_txs:
-                shop = per_shop.get(tx.user_phone)
-                if not shop:
-                    continue
-                shop["total_logs"] += 1
-                tx_created = tx.created_at
-                if tx_created.tzinfo is None:
-                    tx_created = tx_created.replace(tzinfo=timezone.utc)
-                if tx_created >= month_start_utc:
-                    shop["logs_this_month"] += 1
-                if tx.intent == "sale":
-                    shop["total_sales_naira"] += tx.total_amount
-
-            for debt in active_debts:
-                shop = per_shop.get(debt.user_phone)
-                if shop:
-                    shop["open_bashi_naira"] += debt.balance
-
-            return {
-                "total_shops": len(users),
-                "total_active_transactions": len(active_txs),
-                "total_sales_tracked_naira": sum(s["total_sales_naira"] for s in per_shop.values()),
-                "total_open_bashi_naira": sum(s["open_bashi_naira"] for s in per_shop.values()),
-                "shops": list(per_shop.values()),
-            }
-
     def get_customer_debt(
         self, user_phone: str, customer_name: str
     ) -> tuple[Optional[DebtorItem], bool]:
         """Look up a single customer's debt status. Returns (DebtorItem_or_None, has_record)."""
         key = normalize_customer_key(customer_name)
         with self.session_factory() as session:
-            # Try exact normalized key first, then fuzzy substring match (e.g. 'Bala' -> 'Malam Bala').
             stmt = select(Debt).where(Debt.user_phone == user_phone, Debt.customer_key == key)
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
@@ -391,3 +515,158 @@ class ClerkaLedger:
                 ),
                 True,
             )
+
+    # --- Owner Admin Panel Operations ---
+
+    def admin_upsert_shop(
+        self,
+        phone: str,
+        shop_name: Optional[str] = None,
+        owner_name: Optional[str] = None,
+        plan: str = "pilot",
+        status: Optional[str] = None,
+        days: Optional[int] = None,
+        monthly_limit: Optional[int] = None,
+    ) -> dict:
+        """Create or update a shop's authorization status, plan, limits, and expiry."""
+        clean_phone = normalize_phone(phone)
+        if not clean_phone:
+            raise ValueError("Valid phone number is required.")
+
+        preset = PLAN_PRESETS.get(plan, PLAN_PRESETS["pilot"])
+        final_status = status or preset["status"]
+        final_limit = monthly_limit if monthly_limit is not None else preset["monthly_limit"]
+        final_days = days if days is not None else preset["days"]
+
+        with self.session_factory() as session:
+            user = session.get(User, clean_phone)
+            if user is None:
+                user = User(
+                    phone_number=clean_phone,
+                    owner_name=owner_name.strip() if owner_name else None,
+                    shop_name=shop_name.strip() if shop_name else None,
+                    preferred_language="ha",
+                    onboarding_step="completed" if shop_name else "awaiting_shop_name",
+                )
+                session.add(user)
+            else:
+                if shop_name is not None and shop_name.strip():
+                    user.shop_name = shop_name.strip()[:120]
+                    user.onboarding_step = "completed"
+                if owner_name is not None and owner_name.strip():
+                    user.owner_name = owner_name.strip()[:120]
+
+            user.status = final_status
+            if final_status != "blocked":
+                user.plan = plan
+                user.monthly_limit = final_limit
+                if final_days > 0:
+                    user.plan_expires_at = datetime.now(timezone.utc) + timedelta(days=final_days)
+
+            session.commit()
+            return {
+                "phone": user.phone_number,
+                "owner_name": user.owner_name,
+                "shop_name": user.shop_name,
+                "status": user.status,
+                "plan": user.plan,
+                "monthly_limit": user.monthly_limit,
+                "plan_expires_at": user.plan_expires_at.isoformat() if user.plan_expires_at else None,
+            }
+
+    def get_admin_stats(self, recent_limit: int = 25) -> dict:
+        """Return full pilot & SaaS metrics, shop list, and recent transaction feed."""
+        month_start_utc = self._month_start_utc()
+
+        with self.session_factory() as session:
+            users = session.execute(select(User).order_by(desc(User.created_at))).scalars().all()
+            active_txs = (
+                session.execute(
+                    select(Transaction)
+                    .where(Transaction.is_cancelled == False)  # noqa: E712
+                    .order_by(desc(Transaction.id))
+                )
+                .scalars()
+                .all()
+            )
+            active_debts = (
+                session.execute(select(Debt).where(Debt.balance > 0)).scalars().all()
+            )
+
+            per_shop: dict[str, dict] = {}
+            for u in users:
+                per_shop[u.phone_number] = {
+                    "phone": u.phone_number,
+                    "owner_name": u.owner_name or "—",
+                    "shop_name": u.shop_name or "Unregistered Shop",
+                    "language": u.preferred_language,
+                    "status": u.status or "trial",
+                    "plan": u.plan or "trial",
+                    "monthly_limit": u.monthly_limit or DEFAULT_TRIAL_LIMIT,
+                    "plan_expires_at": (
+                        u.plan_expires_at.astimezone(WAT).strftime("%d %b %Y")
+                        if u.plan_expires_at
+                        else "No expiry"
+                    ),
+                    "created_at": (
+                        u.created_at.astimezone(WAT).strftime("%d %b %Y")
+                        if u.created_at
+                        else ""
+                    ),
+                    "logs_this_month": 0,
+                    "total_logs": 0,
+                    "total_sales_naira": 0,
+                    "open_bashi_naira": 0,
+                }
+
+            for tx in active_txs:
+                shop = per_shop.get(tx.user_phone)
+                if not shop:
+                    continue
+                shop["total_logs"] += 1
+                tx_created = tx.created_at
+                if tx_created.tzinfo is None:
+                    tx_created = tx_created.replace(tzinfo=timezone.utc)
+                if tx_created >= month_start_utc:
+                    shop["logs_this_month"] += 1
+                if tx.intent == "sale":
+                    shop["total_sales_naira"] += tx.total_amount
+
+            for debt in active_debts:
+                shop = per_shop.get(debt.user_phone)
+                if shop:
+                    shop["open_bashi_naira"] += debt.balance
+
+            recent_transactions = []
+            for tx in active_txs[:recent_limit]:
+                shop = per_shop.get(tx.user_phone)
+                tx_dt = tx.created_at
+                if tx_dt.tzinfo is None:
+                    tx_dt = tx_dt.replace(tzinfo=timezone.utc)
+                recent_transactions.append(
+                    {
+                        "id": tx.id,
+                        "time": tx_dt.astimezone(WAT).strftime("%d %b, %H:%M"),
+                        "shop": (shop["shop_name"] if shop else tx.user_phone),
+                        "phone": tx.user_phone,
+                        "intent": tx.intent,
+                        "item": tx.item or "—",
+                        "total_amount": tx.total_amount,
+                        "amount_paid": tx.amount_paid,
+                        "balance_owed": tx.balance_owed,
+                        "customer_name": tx.customer_name or "—",
+                        "language": tx.language,
+                        "transcript": tx.transcript,
+                    }
+                )
+
+            return {
+                "invite_only": os.getenv("CLERKA_INVITE_ONLY", "false").strip().lower() == "true",
+                "total_shops": len(users),
+                "logs_this_month": sum(s["logs_this_month"] for s in per_shop.values()),
+                "total_active_transactions": len(active_txs),
+                "total_sales_tracked_naira": sum(s["total_sales_naira"] for s in per_shop.values()),
+                "total_open_bashi_naira": sum(s["open_bashi_naira"] for s in per_shop.values()),
+                "shops": list(per_shop.values()),
+                "recent_transactions": recent_transactions,
+            }

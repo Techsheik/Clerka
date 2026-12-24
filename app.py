@@ -1,4 +1,4 @@
-"""Clerka Phase 3 — FastAPI WhatsApp Cloud API server with persistent ledger & core commands."""
+"""Clerka v0.5.0 — FastAPI WhatsApp Cloud API server with onboarding, plan gating, and Admin Panel."""
 
 from __future__ import annotations
 
@@ -10,14 +10,17 @@ from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from pydantic import BaseModel
 
+from clerka.admin_ui import ADMIN_HTML
 from clerka.brain import ClerkaBrain
 from clerka.formatter import (
     build_debt_reminder_link,
-    build_short_reminder_link,
+    format_access_denied,
     format_daily_summary,
     format_debtor_list,
+    format_onboarding_completed,
     format_single_debtor_status,
     format_undo_reply,
     format_welcome_message,
@@ -37,7 +40,7 @@ logger = logging.getLogger("clerka.app")
 
 app = FastAPI(
     title="Clerka WhatsApp Bookkeeping API",
-    version="0.4.0",
+    version="0.5.0",
     description="Voice-first Hausa/English bookkeeping assistant for Nigerian market traders.",
 )
 
@@ -49,12 +52,23 @@ _SEEN_IDS_SET: set[str] = set()
 _UNDO_WORDS = {"soke", "goge", "undo", "cancel"}
 _SUMMARY_WORDS = {"summary", "lissafi", "lissafin yau", "report"}
 _DEBTOR_WORDS = {"debtors", "bashi", "masu bashi", "debtor"}
-_GREETING_WORDS = {"hi", "hello", "hey", "salamu alaikum", "assalamu alaikum", "sannu", "help", "taimako", "start"}
+_EN_GREETINGS = {"hi", "hello", "hey", "help", "start", "good morning", "good afternoon", "good evening"}
+_HA_GREETINGS = {"salamu alaikum", "assalamu alaikum", "sannu", "taimako", "barka da zuwa", "ina kwana", "ina wuni"}
 
 # Lazy singletons (also easy to override in tests).
 _brain: Optional[ClerkaBrain] = None
 _wa_client: Optional[WhatsAppClient] = None
 _ledger: Optional[ClerkaLedger] = None
+
+
+class AdminShopUpdate(BaseModel):
+    phone: str
+    shop_name: Optional[str] = None
+    owner_name: Optional[str] = None
+    plan: str = "pilot"
+    status: Optional[str] = None
+    days: Optional[int] = None
+    monthly_limit: Optional[int] = None
 
 
 def get_brain() -> ClerkaBrain:
@@ -89,14 +103,33 @@ def _is_duplicate(message_id: str) -> bool:
     return False
 
 
+def _verify_admin_key(x_admin_key: Optional[str]) -> None:
+    expected_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="ADMIN_API_KEY not configured")
+    if x_admin_key != expected_key:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
 def extract_incoming_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Pull individual trader messages out of Meta's nested webhook JSON."""
+    """Pull individual trader messages + WhatsApp profile names out of Meta's webhook JSON."""
     messages: list[dict[str, Any]] = []
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            contacts_map: dict[str, str] = {}
+            for contact in value.get("contacts", []):
+                wa_id = contact.get("wa_id")
+                profile_name = (contact.get("profile") or {}).get("name")
+                if wa_id and profile_name:
+                    contacts_map[wa_id] = profile_name
+
             for msg in value.get("messages", []):
-                messages.append(msg)
+                sender = msg.get("from")
+                enriched = dict(msg)
+                if sender and sender in contacts_map:
+                    enriched["_profile_name"] = contacts_map[sender]
+                messages.append(enriched)
     return messages
 
 
@@ -106,12 +139,47 @@ def _match_text_shortcut(text_body: str, default_lang: str) -> Optional[LedgerEn
         lang = "ha" if lowered in {"soke", "goge"} else "en"
         return LedgerEntry(intent="undo", transcript=text_body, language=lang, confidence="high")
     if lowered in _SUMMARY_WORDS:
-        lang = "ha" if lowered in {"lissafi", "lissafin yau"} else ("en" if lowered in {"summary", "report"} else default_lang)
-        return LedgerEntry(intent="query_summary", transcript=text_body, language=lang, confidence="high")
+        lang = (
+            "ha"
+            if lowered in {"lissafi", "lissafin yau"}
+            else ("en" if lowered in {"summary", "report"} else default_lang)
+        )
+        return LedgerEntry(
+            intent="query_summary", transcript=text_body, language=lang, confidence="high"
+        )
     if lowered in _DEBTOR_WORDS:
         lang = "ha" if lowered in {"bashi", "masu bashi"} else "en"
-        return LedgerEntry(intent="query_debtors", transcript=text_body, language=lang, confidence="high")
+        return LedgerEntry(
+            intent="query_debtors", transcript=text_body, language=lang, confidence="high"
+        )
     return None
+
+
+def _looks_like_shop_name(text_body: str) -> bool:
+    """Heuristic: short plain text with no Naira digits and not a command is likely a shop name."""
+    cleaned = text_body.strip()
+    if not cleaned or len(cleaned) > 70 or len(cleaned.split()) > 8:
+        return False
+    if any(ch.isdigit() for ch in cleaned):
+        return False
+    lowered = " ".join(cleaned.lower().split())
+    if lowered in _UNDO_WORDS | _SUMMARY_WORDS | _DEBTOR_WORDS | _EN_GREETINGS | _HA_GREETINGS:
+        return False
+    return True
+
+
+def _cta_button_for_debtor(debtor: Any, language: str) -> dict[str, Any]:
+    reminder_url = build_debt_reminder_link(debtor, language=language)
+    if language == "en":
+        btn = "📩 Send Reminder"
+        footer = "Free reminder from your WhatsApp"
+    elif language == "mixed":
+        btn = "📩 Send Reminder"
+        footer = "Kyauta daga WhatsApp dinka"
+    else:
+        btn = "📩 Tura Tunatarwa"
+        footer = "Kyauta daga WhatsApp dinka"
+    return {"button_text": btn, "url": reminder_url, "footer": footer}
 
 
 def _execute_ledger_action(
@@ -120,8 +188,9 @@ def _execute_ledger_action(
     entry: LedgerEntry,
     message_id: str,
     public_base_url: Optional[str] = None,
+    owner_name: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Execute DB action and return reply payload dict: {'kind': 'text'|'cta', ...}."""
+    """Execute DB action (with monthly quota check for new logs) and return reply payload dict."""
     # Safety guardrail: never log a ₦0 debt_payment; if a customer name was mentioned, treat as debt check!
     if (
         entry.intent == "debt_payment"
@@ -143,7 +212,17 @@ def _execute_ledger_action(
         entry = entry.model_copy(update={"intent": "unknown"})
 
     if entry.intent in ("sale", "expense", "debt_payment"):
-        result = ledger.record_entry(sender, entry, whatsapp_message_id=message_id)
+        quota_check = ledger.check_user_access(
+            sender, owner_name=owner_name, check_monthly_limit=True
+        )
+        if not quota_check.allowed:
+            return {
+                "kind": "text",
+                "body": format_access_denied(quota_check, language=entry.language),
+            }
+        result = ledger.record_entry(
+            sender, entry, whatsapp_message_id=message_id, owner_name=owner_name
+        )
         if result.already_processed:
             logger.info("Skipping duplicate message %s (already in DB)", message_id)
             return None
@@ -160,7 +239,6 @@ def _execute_ledger_action(
     if entry.intent == "query_debtors":
         if entry.customer_name:
             debtor, has_record = ledger.get_customer_debt(sender, entry.customer_name)
-            is_hausa = entry.language in ("ha", "mixed")
             if has_record and debtor is not None and debtor.balance > 0:
                 body = format_single_debtor_status(
                     entry.customer_name,
@@ -169,18 +247,7 @@ def _execute_ledger_action(
                     language=entry.language,
                     include_inline_link=False,
                 )
-                reminder_url = build_debt_reminder_link(debtor, is_hausa=is_hausa)
-                return {
-                    "kind": "cta",
-                    "body": body,
-                    "button_text": "📩 Tura Tunatarwa" if is_hausa else "📩 Send Reminder",
-                    "url": reminder_url,
-                    "footer": (
-                        "Kyauta daga WhatsApp dinka"
-                        if is_hausa
-                        else "Free reminder from your WhatsApp"
-                    ),
-                }
+                return {"kind": "cta", "body": body, **_cta_button_for_debtor(debtor, entry.language)}
             return {
                 "kind": "text",
                 "body": format_single_debtor_status(
@@ -188,9 +255,7 @@ def _execute_ledger_action(
                 ),
             }
         debtors = ledger.get_debtors(sender)
-        # If there is only 1 active debtor, use a clean native WhatsApp CTA button (zero URL clutter!).
         if len(debtors) == 1:
-            is_hausa = entry.language in ("ha", "mixed")
             only = debtors[0]
             body = format_single_debtor_status(
                 only.customer_name,
@@ -199,18 +264,7 @@ def _execute_ledger_action(
                 language=entry.language,
                 include_inline_link=False,
             )
-            reminder_url = build_debt_reminder_link(only, is_hausa=is_hausa)
-            return {
-                "kind": "cta",
-                "body": body,
-                "button_text": "📩 Tura Tunatarwa" if is_hausa else "📩 Send Reminder",
-                "url": reminder_url,
-                "footer": (
-                    "Kyauta daga WhatsApp dinka"
-                    if is_hausa
-                    else "Free reminder from your WhatsApp"
-                ),
-            }
+            return {"kind": "cta", "body": body, **_cta_button_for_debtor(only, entry.language)}
         return {
             "kind": "text",
             "body": format_debtor_list(
@@ -224,23 +278,82 @@ def _execute_ledger_action(
 async def process_incoming_message(
     msg: dict[str, Any], public_base_url: Optional[str] = None
 ) -> None:
-    """Download audio (if voice note), parse with ClerkaBrain, update DB, and send 1 reply."""
+    """Download audio (if voice note), check access, parse with ClerkaBrain, update DB, reply."""
     wa = get_whatsapp_client()
     ledger = get_ledger()
     sender = msg.get("from")
     message_id = msg.get("id")
     msg_type = msg.get("type")
+    owner_name = msg.get("_profile_name")
 
     if not sender or not message_id:
         return
 
     logger.info("Processing %s message %s from %s", msg_type, message_id, sender)
-    # Fire read-receipt + typing indicator in parallel so it doesn't delay audio download / AI parsing.
     asyncio.create_task(wa.mark_as_read(message_id))
 
     try:
-        entry: Optional[LedgerEntry] = None
+        # 1. Handle greetings cleanly before access check so language is detected accurately
+        text_body = (msg.get("text", {}).get("body") or "").strip() if msg_type == "text" else ""
+        lowered_text = " ".join(text_body.lower().split()) if text_body else ""
+        greeting_lang: Optional[str] = None
+        if lowered_text in _EN_GREETINGS:
+            greeting_lang = "en"
+        elif lowered_text in _HA_GREETINGS:
+            greeting_lang = "ha"
 
+        # 2. Check authorization (new users automatically get 14-day free trial unless invite-only)
+        access = await asyncio.to_thread(
+            ledger.check_user_access, sender, owner_name, False
+        )
+        user_lang = greeting_lang or (access.user.preferred_language if access.user else "ha")
+
+        if not access.allowed:
+            await wa.send_text_message(
+                to=sender,
+                body=format_access_denied(access, language=user_lang),
+                reply_to_message_id=message_id,
+            )
+            return
+
+        # 3. Greeting -> Language-matched Welcome + ask Shop Name if unregistered
+        if msg_type == "text" and greeting_lang is not None:
+            needs_shop = not (access.user and access.user.shop_name)
+            await asyncio.to_thread(
+                ledger.touch_user_onboarding,
+                sender,
+                owner_name,
+                greeting_lang,
+                needs_shop,
+            )
+            await wa.send_text_message(
+                to=sender,
+                body=format_welcome_message(language=greeting_lang, ask_shop_name=needs_shop),
+                reply_to_message_id=message_id,
+            )
+            return
+
+        # 4. If awaiting shop name and trader replies with their shop name -> complete registration!
+        if (
+            msg_type == "text"
+            and access.user
+            and access.user.onboarding_step == "awaiting_shop_name"
+            and _looks_like_shop_name(text_body)
+        ):
+            updated_user = await asyncio.to_thread(
+                ledger.complete_shop_onboarding, sender, text_body, owner_name
+            )
+            await wa.send_text_message(
+                to=sender,
+                body=format_onboarding_completed(
+                    updated_user.shop_name or text_body, language=updated_user.preferred_language
+                ),
+                reply_to_message_id=message_id,
+            )
+            return
+
+        # 5. Parse voice note or text message
+        entry: Optional[LedgerEntry] = None
         if msg_type == "audio":
             audio_meta = msg.get("audio", {})
             media_id = audio_meta.get("id")
@@ -254,26 +367,18 @@ async def process_incoming_message(
             )
 
         elif msg_type == "text":
-            text_body = (msg.get("text", {}).get("body") or "").strip()
             if not text_body:
                 return
-            if " ".join(text_body.lower().split()) in _GREETING_WORDS:
-                await wa.send_text_message(
-                    to=sender, body=format_welcome_message(), reply_to_message_id=message_id
-                )
-                return
-            default_lang = await asyncio.to_thread(ledger.get_user_language, sender)
-            entry = _match_text_shortcut(text_body, default_lang)
+            entry = _match_text_shortcut(text_body, user_lang)
             if entry is None:
                 brain = get_brain()
                 entry = await asyncio.to_thread(brain.parse_text, text_body)
 
         else:
-            unsupported_reply = (
-                "🎙️ *Clerka*\n\n"
-                "Don Allah aika *muryar magana (voice note)* ko *rubutu (text)*.\n"
-                "_Please send a voice note or text message._"
-            )
+            if user_lang == "en":
+                unsupported_reply = "🎙️ *Clerka*\n\nPlease send a *voice note* or *text message*."
+            else:
+                unsupported_reply = "🎙️ *Clerka*\n\nDon Allah aika *muryar magana (voice note)* ko *rubutu*."
             await wa.send_text_message(
                 to=sender, body=unsupported_reply, reply_to_message_id=message_id
             )
@@ -281,16 +386,23 @@ async def process_incoming_message(
 
         if entry is not None:
             logger.info(
-                "Parsed [%s] intent=%s total=%s paid=%s bashi=%s customer=%s",
+                "Parsed [%s] intent=%s lang=%s total=%s paid=%s bashi=%s customer=%s",
                 message_id,
                 entry.intent,
+                entry.language,
                 entry.total_amount,
                 entry.amount_paid,
                 entry.balance_owed,
                 entry.customer_name,
             )
             reply = await asyncio.to_thread(
-                _execute_ledger_action, ledger, sender, entry, message_id, public_base_url
+                _execute_ledger_action,
+                ledger,
+                sender,
+                entry,
+                message_id,
+                public_base_url,
+                owner_name,
             )
             if reply:
                 if reply["kind"] == "cta":
@@ -310,11 +422,11 @@ async def process_incoming_message(
     except Exception as exc:
         logger.exception("Failed processing message %s from %s: %s", message_id, sender, exc)
         try:
-            error_reply = (
-                "⚠️ *An samu tangarda kadan*\n\n"
-                "Don Allah sake tura sakon bayan dakika kadan.\n"
-                "_Temporary issue — please try sending that again._"
-            )
+            lang = await asyncio.to_thread(ledger.get_user_language, sender)
+            if lang == "en":
+                error_reply = "⚠️ *Temporary Issue*\n\nPlease try sending that again in a moment."
+            else:
+                error_reply = "⚠️ *An samu tangarda kadan*\n\nDon Allah sake tura sakon bayan dakika kadan."
             await wa.send_text_message(
                 to=sender, body=error_reply, reply_to_message_id=message_id
             )
@@ -334,6 +446,11 @@ def _detect_public_base_url(request: Request) -> Optional[str]:
     return f"{proto}://{host}".rstrip("/")
 
 
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"service": "Clerka", "status": "ok", "version": "0.5.0"}
+
+
 @app.get("/r/{debt_id}")
 async def redirect_debt_reminder(
     debt_id: int,
@@ -346,25 +463,44 @@ async def redirect_debt_reminder(
         raise HTTPException(status_code=404, detail="Debt already cleared or not found")
     debtor, user_lang = found
     lang = l or user_lang
-    wa_url = build_debt_reminder_link(debtor, is_hausa=(lang != "en"))
+    wa_url = build_debt_reminder_link(debtor, language=lang)
     return RedirectResponse(url=wa_url, status_code=302)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_panel() -> HTMLResponse:
+    """Clerka Owner Admin Panel (password-protected in browser via ADMIN_API_KEY)."""
+    return HTMLResponse(content=ADMIN_HTML)
 
 
 @app.get("/admin/stats")
 async def admin_stats(x_admin_key: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    """Protected pilot metrics: active shops, monthly logs per shop, total Naira tracked."""
-    expected_key = os.getenv("ADMIN_API_KEY", "").strip()
-    if not expected_key:
-        raise HTTPException(status_code=503, detail="ADMIN_API_KEY not configured")
-    if x_admin_key != expected_key:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    """Protected pilot & SaaS metrics, shop list, and recent transactions."""
+    _verify_admin_key(x_admin_key)
     ledger = get_ledger()
     return await asyncio.to_thread(ledger.get_admin_stats)
 
 
-@app.get("/")
-async def root() -> dict[str, str]:
-    return {"service": "Clerka", "status": "ok", "version": "0.4.0"}
+@app.post("/admin/shops")
+async def admin_upsert_shop(
+    body: AdminShopUpdate, x_admin_key: Optional[str] = Header(default=None)
+) -> dict[str, Any]:
+    """Pre-register, approve, upgrade, or block a shop from the Owner Admin Panel."""
+    _verify_admin_key(x_admin_key)
+    ledger = get_ledger()
+    try:
+        return await asyncio.to_thread(
+            ledger.admin_upsert_shop,
+            body.phone,
+            body.shop_name,
+            body.owner_name,
+            body.plan,
+            body.status,
+            body.days,
+            body.monthly_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/health")
@@ -374,7 +510,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "clerka",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "whatsapp_configured": wa.is_configured,
         "database_backend": ledger.engine.dialect.name,
     }
@@ -404,7 +540,7 @@ async def verify_webhook(
 async def receive_webhook(
     request: Request, background_tasks: BackgroundTasks
 ) -> dict[str, str]:
-    """Receive incoming WhatsApp messages, return 200 immediately, and process in background."""
+    """Receive incoming WhatsApp messages (inline on Vercel serverless, background on containers)."""
     raw_body = await request.body()
     app_secret = os.getenv("WHATSAPP_APP_SECRET")
     signature = request.headers.get("X-Hub-Signature-256")

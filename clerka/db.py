@@ -1,9 +1,9 @@
-"""SQLAlchemy database models & engine setup (SQLite locally, PostgreSQL/Supabase via DATABASE_URL)."""
+"""SQLAlchemy database models & engine setup (SQLite locally, Neon/Supabase Postgres in cloud)."""
 
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -17,11 +17,15 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    inspect,
+    text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 DEFAULT_SQLITE_PATH = Path(__file__).resolve().parent.parent / "clerka.db"
+DEFAULT_TRIAL_DAYS = int(os.getenv("CLERKA_TRIAL_DAYS", "14"))
+DEFAULT_TRIAL_LIMIT = int(os.getenv("CLERKA_TRIAL_LIMIT", "150"))
 
 
 class Base(DeclarativeBase):
@@ -34,8 +38,20 @@ class User(Base):
     __tablename__ = "users"
 
     phone_number: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     shop_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     preferred_language: Mapped[str] = mapped_column(String(10), default="ha")
+    status: Mapped[str] = mapped_column(String(24), default="trial")  # trial | active | expired | blocked
+    plan: Mapped[str] = mapped_column(String(24), default="trial")  # trial | pilot | starter | pro
+    monthly_limit: Mapped[int] = mapped_column(Integer, default=DEFAULT_TRIAL_LIMIT)
+    plan_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc) + timedelta(days=DEFAULT_TRIAL_DAYS),
+        nullable=True,
+    )
+    onboarding_step: Mapped[str] = mapped_column(
+        String(32), default="completed"
+    )  # awaiting_shop_name | completed
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -99,7 +115,7 @@ def get_database_url(database_url: Optional[str] = None) -> str:
     url = database_url or os.getenv("DATABASE_URL", "").strip()
     if not url:
         return f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}"
-    # Normalize Supabase / Render / Railway URLs to use psycopg v3 driver cleanly.
+    # Normalize Neon / Supabase / Render / Railway URLs to use psycopg v3 driver cleanly.
     if url.startswith("postgres://"):
         url = "postgresql+psycopg://" + url.removeprefix("postgres://")
     elif url.startswith("postgresql://") and "+psycopg" not in url:
@@ -107,11 +123,46 @@ def get_database_url(database_url: Optional[str] = None) -> str:
     return url
 
 
+def _ensure_user_columns(engine: Engine) -> None:
+    """Safely add Phase 4 user management columns to pre-existing users tables without data loss."""
+    inspector = inspect(engine)
+    if "users" not in inspector.get_table_names():
+        return
+
+    existing_cols = {col["name"] for col in inspector.get_columns("users")}
+    is_pg = engine.dialect.name == "postgresql"
+    ts_type = "TIMESTAMPTZ" if is_pg else "DATETIME"
+
+    desired_columns = [
+        ("owner_name", "VARCHAR(120)"),
+        ("status", "VARCHAR(24) DEFAULT 'trial'"),
+        ("plan", "VARCHAR(24) DEFAULT 'trial'"),
+        ("monthly_limit", f"INTEGER DEFAULT {DEFAULT_TRIAL_LIMIT}"),
+        ("plan_expires_at", ts_type),
+        ("onboarding_step", "VARCHAR(32) DEFAULT 'completed'"),
+    ]
+
+    with engine.begin() as conn:
+        for col_name, col_def in desired_columns:
+            if col_name not in existing_cols:
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
+        # Backfill NULL defaults for any rows created before Phase 4
+        conn.execute(text("UPDATE users SET status = 'trial' WHERE status IS NULL"))
+        conn.execute(text("UPDATE users SET plan = 'trial' WHERE plan IS NULL"))
+        conn.execute(
+            text(f"UPDATE users SET monthly_limit = {DEFAULT_TRIAL_LIMIT} WHERE monthly_limit IS NULL")
+        )
+        conn.execute(
+            text("UPDATE users SET onboarding_step = 'completed' WHERE onboarding_step IS NULL")
+        )
+
+
 def init_db(database_url: Optional[str] = None) -> tuple[Engine, sessionmaker[Session]]:
-    """Create SQLAlchemy engine, ensure tables exist, and return (engine, SessionLocal)."""
+    """Create SQLAlchemy engine, ensure tables & columns exist, and return (engine, SessionLocal)."""
     url = get_database_url(database_url)
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
     Base.metadata.create_all(bind=engine)
+    _ensure_user_columns(engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     return engine, session_factory
