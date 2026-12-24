@@ -417,11 +417,15 @@ async def receive_webhook(
     public_base_url = _detect_public_base_url(request)
 
     queued = 0
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("CLERKA_SYNC_WEBHOOK"))
     for msg in incoming:
         msg_id = msg.get("id")
         if not msg_id or _is_duplicate(msg_id):
             continue
-        background_tasks.add_task(process_incoming_message, msg, public_base_url)
+        if is_serverless:
+            await process_incoming_message(msg, public_base_url)
+        else:
+            background_tasks.add_task(process_incoming_message, msg, public_base_url)
         queued += 1
 
     return {"status": "ok", "queued": str(queued)}
