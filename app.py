@@ -362,6 +362,11 @@ async def admin_stats(x_admin_key: Optional[str] = Header(default=None)) -> dict
     return await asyncio.to_thread(ledger.get_admin_stats)
 
 
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"service": "Clerka", "status": "ok", "version": "0.4.0"}
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     wa = get_whatsapp_client()
@@ -382,7 +387,7 @@ async def verify_webhook(
     hub_challenge: Optional[str] = Query(default=None, alias="hub.challenge"),
 ) -> PlainTextResponse:
     """Meta WhatsApp Cloud API webhook verification handshake."""
-    expected_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+    expected_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip()
     if not expected_token:
         logger.error("WHATSAPP_VERIFY_TOKEN is not set in .env")
         raise HTTPException(status_code=500, detail="Webhook verify token not configured")
