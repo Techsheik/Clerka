@@ -600,6 +600,103 @@ def test_8_itemized_list_capped_at_15_most_recent() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_9_nigerian_title_and_spelling_matching() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_mallam.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="send_reminder",
+                            customer_name="Mallam Haruna",
+                            language="en",
+                            confidence="high",
+                            transcript="Remind mallam haruna",
+                        )
+                    ]
+                )
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Sugar",
+                total_amount=100000,
+                amount_paid=0,
+                balance_owed=100000,
+                customer_name="Malam Haruna",
+                language="en",
+                confidence="high",
+                transcript="Malam Haruna sugar 100k",
+            ),
+            whatsapp_message_id="m_mh",
+        )
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Oil",
+                total_amount=20000,
+                amount_paid=0,
+                balance_owed=20000,
+                customer_name="Haruna Yusuf",
+                language="en",
+                confidence="high",
+                transcript="Haruna Yusuf oil 20k",
+            ),
+            whatsapp_message_id="m_hy",
+        )
+
+        # 1. 'Remind mallam haruna' matches 'Malam Haruna' and sends CTA button!
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_rem_mh", "Remind mallam haruna")
+            )
+        )
+        assert len(wa.sent_ctas) == 1, f"Expected CTA button, got texts={wa.sent_texts}"
+        assert "Malam Haruna" in wa.sent_ctas[0]["body"]
+        assert "₦100,000" in wa.sent_ctas[0]["body"]
+
+        # 2. Variants ('Mal. Haruna', 'Mallam Harunna') match 'Malam Haruna'; 'Malam Musa' does NOT!
+        d1, ok1 = ledger.get_customer_debt(phone, "Mal. Haruna")
+        assert ok1 and d1 and d1.customer_name == "Malam Haruna"
+        d2, ok2 = ledger.get_customer_debt(phone, "Mallam Harunna")
+        assert ok2 and d2 and d2.customer_name == "Malam Haruna"
+        d3, ok3 = ledger.get_customer_debt(phone, "Malam Musa")
+        assert not ok3 and d3 is None
+
+        # 3. 'Haruna' alone is still flagged as ambiguous (2 Harunas), while 'Mallam Haruna' is exact!
+        assert len(ledger.find_ambiguous_debtors(phone, "Haruna")) == 2
+        assert ledger.find_ambiguous_debtors(phone, "Mallam Haruna") == []
+
+        # 4. Repayment under 'Mallam Haruna' reduces 'Malam Haruna' without creating duplicate row
+        res = ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="debt_payment",
+                total_amount=40000,
+                amount_paid=40000,
+                balance_owed=0,
+                customer_name="Mallam Haruna",
+                language="en",
+                confidence="high",
+                transcript="Mallam Haruna paid 40k",
+            ),
+            whatsapp_message_id="m_pay_mh",
+        )
+        assert res.matched_customer_name == "Malam Haruna"
+        assert res.customer_remaining_debt == 60000
+        assert len(ledger.get_debtors(phone)) == 2
+        print("PASS: test_9_nigerian_title_and_spelling_matching")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -609,4 +706,5 @@ if __name__ == "__main__":
     test_6_pending_draft_expiry_and_clear_on_unrelated()
     test_7_edit_last_rejects_old_entry()
     test_8_itemized_list_capped_at_15_most_recent()
-    print("\nALL 8 v0.7.0 TESTS PASSED!")
+    test_9_nigerian_title_and_spelling_matching()
+    print("\nALL 9 v0.7.0 TESTS PASSED!")

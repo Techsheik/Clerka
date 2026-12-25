@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from typing import Optional
 
 from sqlalchemy import desc, select
@@ -31,9 +33,97 @@ PLAN_PRESETS: dict[str, dict] = {
 }
 
 
+_HONORIFIC_ALIASES: dict[str, str] = {
+    "mallam": "malam",
+    "mal": "malam",
+    "mlm": "malam",
+    "mallama": "malama",
+    "alh": "alhaji",
+    "hajia": "hajiya",
+    "haj": "hajiya",
+    "sheik": "sheikh",
+    "ustadh": "ustaz",
+    "mohammed": "muhammad",
+    "muhammed": "muhammad",
+    "mohd": "muhammad",
+    "ibraheem": "ibrahim",
+}
+
+_HONORIFIC_WORDS: set[str] = {
+    "malam",
+    "malama",
+    "alhaji",
+    "hajiya",
+    "sheikh",
+    "ustaz",
+    "mr",
+    "mrs",
+    "miss",
+    "dr",
+    "chief",
+}
+
+
 def normalize_customer_key(name: str) -> str:
     """Normalize customer names so 'Malam Bala' and 'malam  bala' map to the same debtor."""
     return " ".join(name.strip().lower().split())
+
+
+def canonical_customer_name(name: str) -> str:
+    """Normalize Nigerian honorifics & spelling variants (e.g. 'Mallam Haruna' -> 'malam haruna')."""
+    cleaned = re.sub(r"[^\w\s]", " ", name.lower())
+    tokens = [_HONORIFIC_ALIASES.get(tok, tok) for tok in cleaned.split() if tok]
+    return " ".join(tokens)
+
+
+def _core_customer_name(canonical_name: str) -> str:
+    """Strip common honorific titles so typo matching compares the actual person's name."""
+    tokens = [t for t in canonical_name.split() if t not in _HONORIFIC_WORDS]
+    return " ".join(tokens) if tokens else canonical_name
+
+
+def _match_debt_rows(rows: list[Debt], queried_name: str) -> tuple[list[Debt], bool]:
+    """Match Debt rows against queried_name across spelling variants, substrings, and minor typos."""
+    q_canon = canonical_customer_name(queried_name)
+    if not q_canon:
+        return [], False
+
+    # Tier 1: Exact canonical match ('Mallam Haruna' == 'Malam Haruna', 'Alh. Garba' == 'Alhaji Garba')
+    exact = [r for r in rows if canonical_customer_name(r.customer_name) == q_canon]
+    if exact:
+        return exact, True
+
+    # Tier 2: Substring / core-name match ('Bala' -> 'Malam Bala', 'Haruna' -> 'Malam Haruna' & 'Haruna Yusuf')
+    q_core = _core_customer_name(q_canon)
+    sub = [
+        r
+        for r in rows
+        if (q_canon in canonical_customer_name(r.customer_name))
+        or (canonical_customer_name(r.customer_name) in q_canon)
+        or (
+            len(q_core) >= 3
+            and q_core == _core_customer_name(canonical_customer_name(r.customer_name))
+        )
+    ]
+    if sub:
+        return sub, False
+
+    # Tier 3: Minor typo / phonetic tolerance on core name (e.g. 'Mallam Harunna' -> 'Malam Haruna')
+    if len(q_core) >= 4:
+        scored: list[tuple[float, Debt]] = []
+        for r in rows:
+            c_core = _core_customer_name(canonical_customer_name(r.customer_name))
+            if not c_core:
+                continue
+            ratio = SequenceMatcher(None, q_core, c_core).ratio()
+            if ratio >= 0.84:
+                scored.append((ratio, r))
+        if scored:
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            best_ratio = scored[0][0]
+            return [r for ratio, r in scored if best_ratio - ratio <= 0.05], False
+
+    return [], False
 
 
 def normalize_phone(phone: str) -> str:
@@ -321,26 +411,21 @@ class ClerkaLedger:
         stmt = select(Debt).where(Debt.user_phone == user_phone, Debt.customer_key == key)
         debt = session.execute(stmt).scalar_one_or_none()
 
-        # Fuzzy match existing debtor when unambiguous (e.g., 'Bala' -> 'Malam Bala')
+        # Smart matching across Nigerian honorifics ('Mallam'=='Malam'), partial names, and minor typos
         if debt is None:
             candidates = (
                 session.execute(select(Debt).where(Debt.user_phone == user_phone))
                 .scalars()
                 .all()
             )
-            active_matches = [
-                c
-                for c in candidates
-                if c.balance > 0 and (key in c.customer_key or c.customer_key in key)
-            ]
+            active_candidates = [c for c in candidates if c.balance > 0]
+            active_matches, _ = _match_debt_rows(active_candidates, customer_name)
             if len(active_matches) == 1:
                 debt = active_matches[0]
-            elif delta < 0:
-                any_matches = [
-                    c for c in candidates if key in c.customer_key or c.customer_key in key
-                ]
-                if len(any_matches) == 1:
-                    debt = any_matches[0]
+            else:
+                all_matches, is_exact = _match_debt_rows(candidates, customer_name)
+                if len(all_matches) == 1 and (is_exact or delta < 0):
+                    debt = all_matches[0]
 
         if debt is None:
             new_balance = max(0, delta)
@@ -623,7 +708,7 @@ class ClerkaLedger:
             )
 
     def find_ambiguous_debtors(self, user_phone: str, customer_name: str) -> list[DebtorItem]:
-        """Return 2+ active debtors if customer_name is ambiguous (no exact match, multiple fuzzy matches)."""
+        """Return 2+ active debtors if customer_name is ambiguous (no exact canonical match, 2+ fuzzy matches)."""
         key = normalize_customer_key(customer_name)
         with self.session_factory() as session:
             exact = session.execute(
@@ -640,36 +725,42 @@ class ClerkaLedger:
                 .scalars()
                 .all()
             )
-            matches = [
-                DebtorItem(
-                    id=c.id,
-                    customer_name=c.customer_name,
-                    balance=c.balance,
-                    customer_phone=c.customer_phone,
-                )
-                for c in candidates
-                if key in c.customer_key or c.customer_key in key
-            ]
-            return matches if len(matches) >= 2 else []
+            matched, is_exact = _match_debt_rows(candidates, customer_name)
+            if is_exact and len(matched) == 1:
+                return []
+            if len(matched) >= 2:
+                return [
+                    DebtorItem(
+                        id=c.id,
+                        customer_name=c.customer_name,
+                        balance=c.balance,
+                        customer_phone=c.customer_phone,
+                    )
+                    for c in matched
+                ]
+            return []
 
     def get_customer_debt(
         self, user_phone: str, customer_name: str
     ) -> tuple[Optional[DebtorItem], bool]:
-        """Look up a single customer's debt status. Returns (DebtorItem_or_None, has_record)."""
+        """Look up a single customer's debt status across title/spelling variants ('Mallam'=='Malam')."""
         key = normalize_customer_key(customer_name)
         with self.session_factory() as session:
             stmt = select(Debt).where(Debt.user_phone == user_phone, Debt.customer_key == key)
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
                 all_rows = (
-                    session.execute(select(Debt).where(Debt.user_phone == user_phone))
+                    session.execute(
+                        select(Debt)
+                        .where(Debt.user_phone == user_phone)
+                        .order_by(desc(Debt.balance))
+                    )
                     .scalars()
                     .all()
                 )
-                for candidate in all_rows:
-                    if key in candidate.customer_key or candidate.customer_key in key:
-                        row = candidate
-                        break
+                matched, _ = _match_debt_rows(all_rows, customer_name)
+                if matched:
+                    row = matched[0]
             if row is None:
                 return None, False
             return (
