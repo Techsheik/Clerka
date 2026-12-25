@@ -467,10 +467,146 @@ def test_5_send_reminder_intent() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_6_pending_draft_expiry_and_clear_on_unrelated() -> None:
+    from datetime import datetime, timedelta, timezone
+    from clerka.db import User
+
+    tmp_db = ROOT / "tests" / "_tmp_v07_draft_ttl.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain([])
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+        ledger.complete_shop_onboarding(phone, "Tekshek Provision shop", "Abdallah")
+
+        # 1. Draft older than 10 minutes auto-expires
+        ledger.set_pending_draft(phone, "I sold two bag of rice today.")
+        with ledger.session_factory() as session:
+            u = session.get(User, phone)
+            u.pending_draft_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+            session.commit()
+        assert ledger.get_active_pending_draft(phone) is None
+
+        # 2. Fresh draft is auto-cleared when trader sends unrelated SUMMARY shortcut
+        ledger.set_pending_draft(phone, "I sold two bag of rice today.")
+        assert ledger.get_active_pending_draft(phone) == "I sold two bag of rice today."
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "m_sum", "SUMMARY")))
+        assert ledger.get_active_pending_draft(phone) is None
+        assert len(wa.sent_texts) == 1
+        assert "Summary" in wa.sent_texts[0]["body"]
+        print("PASS: test_6_pending_draft_expiry_and_clear_on_unrelated")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_7_edit_last_rejects_old_entry() -> None:
+    from datetime import datetime, timedelta, timezone
+    from clerka.db import Transaction
+
+    tmp_db = ROOT / "tests" / "_tmp_v07_edit_ttl.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="edit_last",
+                            language="en",
+                            confidence="high",
+                            transcript="Oh I made a mistake, it 15k each",
+                        )
+                    ]
+                )
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+        res = ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Parle G biscuit",
+                quantity=10,
+                unit="cartons",
+                total_amount=100000,
+                amount_paid=100000,
+                balance_owed=0,
+                language="en",
+                confidence="high",
+                transcript="10 cartons Parle G 100k",
+            ),
+            whatsapp_message_id="m_old",
+        )
+        # Backdate entry by 20 minutes (> 15m edit safety window)
+        with ledger.session_factory() as session:
+            tx = session.get(Transaction, res.transaction.id)
+            tx.created_at = datetime.now(timezone.utc) - timedelta(minutes=20)
+            session.commit()
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_late_edit", "Oh I made a mistake, it 15k each")
+            )
+        )
+        assert len(wa.sent_texts) == 1
+        body = wa.sent_texts[0]["body"]
+        assert "Too Old to Auto-Edit" in body
+        assert "UNDO" in body
+        # Original ₦100,000 transaction MUST remain intact!
+        still_last = ledger.get_last_transaction(phone)
+        assert still_last is not None and still_last.total_amount == 100000
+        print("PASS: test_7_edit_last_rejects_old_entry")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_8_itemized_list_capped_at_15_most_recent() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_cap15.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        if tmp_db.exists():
+            tmp_db.unlink()
+        ledger = ClerkaLedger(database_url=f"sqlite:///{tmp_db}")
+        phone = "2347081127005"
+        for i in range(1, 21):
+            ledger.record_entry(
+                phone,
+                LedgerEntry(
+                    intent="sale",
+                    item=f"Product #{i}",
+                    total_amount=1000 * i,
+                    amount_paid=1000 * i,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript=f"Sold Product #{i}",
+                ),
+                whatsapp_message_id=f"m_cap_{i}",
+            )
+
+        summary = ledger.get_daily_summary(phone, timeframe="today")
+        itemized = format_daily_summary(summary, language="en", include_items=True)
+        assert "Product #20" in itemized
+        assert "Product #6" in itemized
+        assert "Product #5" not in itemized
+        assert "Product #1*" not in itemized
+        assert "+5 earlier" in itemized
+        assert "5 earlier entries" in itemized
+        assert "Total Sales:* ₦210,000 (20)" in itemized
+        assert len(itemized) < 4096
+        print("PASS: test_8_itemized_list_capped_at_15_most_recent")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
     test_3_smart_edit_last_one_step()
     test_4_pending_draft_and_clean_followup()
     test_5_send_reminder_intent()
-    print("\nALL 5 v0.7.0 TESTS PASSED!")
+    test_6_pending_draft_expiry_and_clear_on_unrelated()
+    test_7_edit_last_rejects_old_entry()
+    test_8_itemized_list_capped_at_15_most_recent()
+    print("\nALL 8 v0.7.0 TESTS PASSED!")

@@ -218,8 +218,8 @@ class ClerkaLedger:
             user.pending_draft_at = datetime.now(timezone.utc) if draft_text else None
             session.commit()
 
-    def get_active_pending_draft(self, phone: str, max_age_minutes: int = 15) -> Optional[str]:
-        """Return the trader's pending incomplete draft if saved within max_age_minutes."""
+    def get_active_pending_draft(self, phone: str, max_age_minutes: int = 10) -> Optional[str]:
+        """Return the trader's pending incomplete draft if saved within max_age_minutes (default 10m)."""
         with self.session_factory() as session:
             user = session.get(User, phone)
             if user is None or not user.pending_draft or not user.pending_draft_at:

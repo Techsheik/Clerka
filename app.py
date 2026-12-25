@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from dotenv import load_dotenv
@@ -23,6 +24,7 @@ from clerka.formatter import (
     format_daily_summary,
     format_debtor_list,
     format_edit_confirmation,
+    format_edit_too_old,
     format_follow_up_question,
     format_multi_entry_reply,
     format_onboarding_completed,
@@ -555,8 +557,9 @@ def _apply_edit_last(
     correction_text: str,
     message_id: str,
     owner_name: Optional[str] = None,
+    max_age_minutes: int = 15,
 ) -> dict[str, Any]:
-    """Edit the trader's most recent entry in 1 step (undo old + log corrected entry)."""
+    """Edit the trader's most recent entry in 1 step (only within max_age_minutes)."""
     last_tx = ledger.get_last_transaction(sender)
     if last_tx is None:
         if edit_entry.language == "en":
@@ -568,6 +571,19 @@ def _apply_edit_last(
             "kind": "text",
             "body": "ℹ️ *Babu abin gyarawa*\n\nBabu rubutun baya da za a gyara.",
         }
+
+    # Safety guardrail: never silently overwrite an entry older than max_age_minutes (default 15m).
+    tx_created = last_tx.created_at
+    if tx_created is not None:
+        if tx_created.tzinfo is None:
+            tx_created = tx_created.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - tx_created > timedelta(minutes=max_age_minutes):
+            return {
+                "kind": "text",
+                "body": format_edit_too_old(
+                    last_tx, max_age_minutes=max_age_minutes, language=edit_entry.language
+                ),
+            }
 
     correction_prompt = (
         "The trader wants to EDIT/CORRECT their most recent bookkeeping entry.\n"

@@ -643,7 +643,7 @@ def _summary_title(summary: DailySummary, mode: str) -> str:
 
 
 def _format_summary_items(summary: DailySummary, mode: str) -> list[str]:
-    """Render an itemized numbered breakdown of sales, expenses, and debt payments."""
+    """Render an itemized numbered breakdown capped at the 15 most recent items."""
     if not summary.items:
         if mode == "en":
             return ["_No sales or expenses recorded for this period._", ""]
@@ -651,9 +651,21 @@ def _format_summary_items(summary: DailySummary, mode: str) -> list[str]:
             return ["_No ciniki or expenses recorded for this period._", ""]
         return ["_Babu ciniki ko kashe kudi a wannan lokacin._", ""]
 
+    max_shown = 15
+    total_items = len(summary.items)
+    earlier_count = max(0, total_items - max_shown)
+    shown_items = summary.items[-max_shown:] if earlier_count > 0 else summary.items
+
     lines: list[str] = []
-    max_shown = 25
-    for idx, it in enumerate(summary.items[:max_shown], start=1):
+    if earlier_count > 0:
+        if mode == "en":
+            lines.append(f"_Showing the {max_shown} most recent items (+{earlier_count} earlier):_")
+        elif mode == "mixed":
+            lines.append(f"_Showing the {max_shown} most recent items (+{earlier_count} earlier):_")
+        else:
+            lines.append(f"_Ana nuna sabbin rubutu {max_shown} na karshe (+{earlier_count} na baya):_")
+
+    for idx, it in enumerate(shown_items, start=1):
         intent = it.get("intent")
         label = _format_item_fields(it.get("item"), it.get("quantity"), it.get("unit"), mode)
         total = int(it.get("total_amount") or 0)
@@ -678,12 +690,13 @@ def _format_summary_items(summary: DailySummary, mode: str) -> list[str]:
             who = customer or ("Kwastoma" if mode == "ha" else "Customer")
             lines.append(f"{idx}. 💰 *{pay_lbl}:* {who} — {_naira(paid)}{ch_tag}")
 
-    remaining = len(summary.items) - max_shown
-    if remaining > 0:
+    if earlier_count > 0:
         if mode == "en":
-            lines.append(f"_...and {remaining} more entries._")
+            lines.append(f"_...and {earlier_count} earlier entries included in totals below._")
+        elif mode == "mixed":
+            lines.append(f"_...and {earlier_count} earlier entries included in totals below._")
         else:
-            lines.append(f"_...da sauran rubutu {remaining}._")
+            lines.append(f"_...da sauran rubutu {earlier_count} na baya a cikin jimillar kasa._")
 
     lines.append("")
     return lines
@@ -1080,6 +1093,46 @@ def format_edit_confirmation(
         )
     lines.extend(["", "_Aika *SOKE* idan har yanzu akwai kuskure._"])
     return "\n".join(lines)
+
+
+def format_edit_too_old(
+    last_tx: object,
+    max_age_minutes: int = 15,
+    language: str = "ha",
+) -> str:
+    """Protect older entries from accidental overwrite if an edit arrives after max_age_minutes."""
+    mode = _lang_mode(language)
+    label = _format_item_fields(
+        getattr(last_tx, "item", None),
+        getattr(last_tx, "quantity", None),
+        getattr(last_tx, "unit", None),
+        mode,
+    )
+    amount = int(getattr(last_tx, "total_amount", 0) or getattr(last_tx, "amount_paid", 0))
+    if getattr(last_tx, "intent", None) == "debt_payment":
+        cust = getattr(last_tx, "customer_name", None) or ("Kwastoma" if mode == "ha" else "Customer")
+        label = f"Biyan bashi ({cust})" if mode == "ha" else f"Debt payment ({cust})"
+
+    if mode == "en":
+        return (
+            "⏰ *Too Old to Auto-Edit*\n\n"
+            f"Your last entry (*{label} — {_naira(amount)}*) was logged over {max_age_minutes} minutes ago, "
+            "so I didn't overwrite it automatically.\n\n"
+            "_Reply *UNDO* to remove it, or send the corrected entry directly._"
+        )
+    if mode == "mixed":
+        return (
+            "⏰ *Too Old to Auto-Edit*\n\n"
+            f"Your last entry (*{label} — {_naira(amount)}*) was logged over {max_age_minutes} minutes ago, "
+            "so ban canza shi da kaina ba.\n\n"
+            "_Reply *SOKE* or *UNDO* to remove it, or send the corrected entry directly._"
+        )
+    return (
+        "⏰ *Ya Wuce Lokacin Gyara Kai Tsaye*\n\n"
+        f"Rubutun karshe (*{label} — {_naira(amount)}*) ya wuce minti {max_age_minutes} da yi, "
+        "don haka ban canza shi da kaina ba.\n\n"
+        "_Aika *SOKE* don goge shi, ko tura sabon rubutun kai tsaye._"
+    )
 
 
 def format_send_reminder_help(
