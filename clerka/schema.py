@@ -11,6 +11,8 @@ IntentType = Literal[
     "query_summary",
     "query_debtors",
     "undo",
+    "edit_last",
+    "send_reminder",
     "greeting",
     "pos_unsupported",
     "unknown",
@@ -40,10 +42,12 @@ class LedgerEntry(BaseModel):
             "'sale' (sold goods/services, or cash collected/lent on credit/bashi), "
             "'expense' (bought stock, fuel, food, transport, shop cost), "
             "'debt_payment' (a customer paid back previous debt/bashi), "
-            "'query_summary' (asking for sales/profit/summary for today, yesterday, this week, or this month), "
+            "'query_summary' (asking for sales/profit/summary OR itemized list of what was sold for today, yesterday, this week, or this month), "
             "'query_debtors' (asking who owes money/bashi or checking a specific customer's debt), "
-            "'undo' (cancelling/deleting the last entry), "
-            "'greeting' (saying hello, hi, sannu, assalamu alaikum, or asking how Clerka works), "
+            "'undo' (cancelling/deleting the last entry with NO replacement value), "
+            "'edit_last' (correcting a mistake on the previous entry while giving the corrected price/amount/quantity/name, e.g. 'Oh I made a mistake, it is 15k each'), "
+            "'send_reminder' (asking Clerka to send debt reminders to debtors, e.g. 'Send reminder to them' or 'Remind Malam Haruna'), "
+            "'greeting' (saying hello, hi, sannu, barka, assalamu alaikum, or asking how Clerka works), "
             "'pos_unsupported' (reporting POS agent opening float across cash/OPay/Moniepoint wallets or customer cash given to deposit — NOT a buy-and-sell sale/expense), "
             "'unknown' (not a bookkeeping message or unintelligible)."
         )
@@ -93,6 +97,10 @@ class LedgerEntry(BaseModel):
     timeframe: TimeframeType = Field(
         default="today",
         description="For 'query_summary' only: 'today' (yau), 'yesterday' (jiya), 'this_week' (wannan satin), or 'this_month' (wannan watan). Default 'today'.",
+    )
+    include_items: bool = Field(
+        default=False,
+        description="For 'query_summary' only: set True when the trader asks WHAT was sold/bought, asks for the itemized list, or asks for prices/breakdown (e.g. 'What did they buy yesterday?', 'Give me the list of what I sold today and their prices'). False for a short totals-only summary.",
     )
     language: LanguageCode = Field(
         description="Primary language spoken: 'ha' (Hausa), 'en' (English), 'pcm' (Nigerian Pidgin), or 'mixed' (Hausa/English code-switching)."

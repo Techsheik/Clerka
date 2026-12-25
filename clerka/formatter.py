@@ -642,15 +642,68 @@ def _summary_title(summary: DailySummary, mode: str) -> str:
     return f"📊 *{labels.get(tf, 'Lissafi')}{shop_suffix}*\n_{summary.date_label}_"
 
 
-def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
+def _format_summary_items(summary: DailySummary, mode: str) -> list[str]:
+    """Render an itemized numbered breakdown of sales, expenses, and debt payments."""
+    if not summary.items:
+        if mode == "en":
+            return ["_No sales or expenses recorded for this period._", ""]
+        if mode == "mixed":
+            return ["_No ciniki or expenses recorded for this period._", ""]
+        return ["_Babu ciniki ko kashe kudi a wannan lokacin._", ""]
+
+    lines: list[str] = []
+    max_shown = 25
+    for idx, it in enumerate(summary.items[:max_shown], start=1):
+        intent = it.get("intent")
+        label = _format_item_fields(it.get("item"), it.get("quantity"), it.get("unit"), mode)
+        total = int(it.get("total_amount") or 0)
+        paid = int(it.get("amount_paid") or 0)
+        owed = int(it.get("balance_owed") or 0)
+        customer = it.get("customer_name")
+        pm = (it.get("payment_method") or "").lower()
+        ch_tag = " (Transfer)" if pm == "transfer" else (" (POS)" if pm == "pos" else "")
+
+        if intent == "sale":
+            if owed > 0:
+                debt_lbl = "Owed" if mode == "en" else "Bashi"
+                who = f" — {customer}" if customer else ""
+                lines.append(f"{idx}. 🛍️ *{label}* — {_naira(total)} ({debt_lbl}: {_naira(owed)}{who})")
+            else:
+                lines.append(f"{idx}. 🛍️ *{label}* — {_naira(total)}{ch_tag}")
+        elif intent == "expense":
+            exp_lbl = "Expense" if mode == "en" else "Kashe kudi"
+            lines.append(f"{idx}. 💸 *{exp_lbl}:* {label} — {_naira(total)}")
+        elif intent == "debt_payment":
+            pay_lbl = "Debt paid" if mode == "en" else "Biyan bashi"
+            who = customer or ("Kwastoma" if mode == "ha" else "Customer")
+            lines.append(f"{idx}. 💰 *{pay_lbl}:* {who} — {_naira(paid)}{ch_tag}")
+
+    remaining = len(summary.items) - max_shown
+    if remaining > 0:
+        if mode == "en":
+            lines.append(f"_...and {remaining} more entries._")
+        else:
+            lines.append(f"_...da sauran rubutu {remaining}._")
+
+    lines.append("")
+    return lines
+
+
+def format_daily_summary(
+    summary: DailySummary,
+    language: str = "ha",
+    include_items: bool = False,
+) -> str:
     """Format sales, Cash vs Transfer/POS split, expenses, and bashi for any timeframe."""
     mode = _lang_mode(language)
     header = _summary_title(summary, mode)
+    item_lines = _format_summary_items(summary, mode) if include_items else []
 
     if mode == "en":
         lines = [
             header,
             "",
+            *item_lines,
             f"🛍️ *Total Sales:* {_naira(summary.total_sales)} ({summary.sales_count})",
             f"💵 *Cash Received:* {_naira(summary.cash_collected)}",
             f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
@@ -671,6 +724,7 @@ def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
         lines = [
             header,
             "",
+            *item_lines,
             f"🛍️ *Total Sales:* {_naira(summary.total_sales)} ({summary.sales_count})",
             f"💵 *Cash Received:* {_naira(summary.cash_collected)}",
             f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
@@ -690,6 +744,7 @@ def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
     lines = [
         header,
         "",
+        *item_lines,
         f"🛍️ *Jimillar Ciniki:* {_naira(summary.total_sales)} ({summary.sales_count})",
         f"💵 *Kudin Hannu (Cash):* {_naira(summary.cash_collected)}",
         f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
@@ -925,3 +980,181 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
             f"📌 *Sabon bashin {tx.customer_name}:* {_naira(result.customer_remaining_debt)}"
         )
     return "\n".join(lines)
+
+
+def format_follow_up_question(question: str, language: str = "ha") -> str:
+    """Clean, warm follow-up prompt when an entry is missing a price/detail (no 'Didn't Catch That')."""
+    mode = _lang_mode(language)
+    q = question.strip()
+    if mode == "en":
+        return f"💬 *{q}*\n\n_Just reply with the price or missing detail — I'll finish logging it for you._"
+    if mode == "mixed":
+        return f"💬 *{q}*\n\n_Just reply with the price or missing detail — zan karasa rubuta maka._"
+    return f"💬 *{q}*\n\n_Aika kudin ko karin bayani kawai — zan karasa rubuta maka._"
+
+
+def format_edit_confirmation(
+    old_tx: object,
+    new_entry: LedgerEntry,
+    new_result: RecordResult,
+    language: str = "ha",
+) -> str:
+    """Confirm a 1-step edit of the previous entry (old -> new) cleanly."""
+    mode = _lang_mode(language)
+    old_label = _format_item_fields(
+        getattr(old_tx, "item", None),
+        getattr(old_tx, "quantity", None),
+        getattr(old_tx, "unit", None),
+        mode,
+    )
+    old_amount = int(getattr(old_tx, "total_amount", 0) or getattr(old_tx, "amount_paid", 0))
+    if getattr(old_tx, "intent", None) == "debt_payment":
+        old_cust = getattr(old_tx, "customer_name", None) or ("Kwastoma" if mode == "ha" else "Customer")
+        old_label = f"Biyan bashi ({old_cust})" if mode == "ha" else f"Debt payment ({old_cust})"
+
+    new_label = _format_item_fields(new_entry.item, new_entry.quantity, new_entry.unit, mode)
+    new_amount = new_entry.total_amount or new_entry.amount_paid
+    cust_display = new_result.matched_customer_name or new_entry.customer_name
+    if new_entry.intent == "debt_payment":
+        who = cust_display or ("Kwastoma" if mode == "ha" else "Customer")
+        new_label = f"Biyan bashi ({who})" if mode == "ha" else f"Debt payment ({who})"
+
+    if mode == "en":
+        lines = [
+            "✏️ *Entry Updated*",
+            "",
+            f"~{old_label} — {_naira(old_amount)}~",
+            f"✅ *Now:* {new_label} — {_naira(new_amount)}",
+        ]
+        if new_entry.balance_owed > 0:
+            who = f" ({cust_display})" if cust_display else ""
+            lines.append(f"📌 *Balance Owed:* {_naira(new_entry.balance_owed)}{who}")
+        if new_entry.intent == "sale":
+            lines.append(f"📊 *Today's sales:* {_naira(new_result.today_sales_total)}")
+        elif new_entry.intent == "expense":
+            lines.append(f"📊 *Today's expenses:* {_naira(new_result.today_expenses_total)}")
+        elif new_result.customer_remaining_debt is not None and cust_display:
+            lines.append(
+                f"📌 *{cust_display}'s remaining balance:* {_naira(new_result.customer_remaining_debt)}"
+            )
+        lines.extend(["", "_Reply *UNDO* if still wrong._"])
+        return "\n".join(lines)
+
+    if mode == "mixed":
+        lines = [
+            "✏️ *Entry Updated (An Gyara)*",
+            "",
+            f"~{old_label} — {_naira(old_amount)}~",
+            f"✅ *Now:* {new_label} — {_naira(new_amount)}",
+        ]
+        if new_entry.balance_owed > 0:
+            who = f" ({cust_display})" if cust_display else ""
+            lines.append(f"📌 *Bashi:* {_naira(new_entry.balance_owed)}{who}")
+        if new_entry.intent == "sale":
+            lines.append(f"📊 *Today's sales:* {_naira(new_result.today_sales_total)}")
+        elif new_entry.intent == "expense":
+            lines.append(f"📊 *Today's expenses:* {_naira(new_result.today_expenses_total)}")
+        elif new_result.customer_remaining_debt is not None and cust_display:
+            lines.append(
+                f"📌 *Remaining bashi ({cust_display}):* {_naira(new_result.customer_remaining_debt)}"
+            )
+        lines.extend(["", "_Reply *SOKE* or *UNDO* if still wrong._"])
+        return "\n".join(lines)
+
+    lines = [
+        "✏️ *An Gyara Rubutun Karshe*",
+        "",
+        f"~{old_label} — {_naira(old_amount)}~",
+        f"✅ *Yanzu:* {new_label} — {_naira(new_amount)}",
+    ]
+    if new_entry.balance_owed > 0:
+        who = f" ({cust_display})" if cust_display else ""
+        lines.append(f"📌 *Bashi:* {_naira(new_entry.balance_owed)}{who}")
+    if new_entry.intent == "sale":
+        lines.append(f"📊 *Cinikin yau:* {_naira(new_result.today_sales_total)}")
+    elif new_entry.intent == "expense":
+        lines.append(f"📊 *Kashe kudin yau:* {_naira(new_result.today_expenses_total)}")
+    elif new_result.customer_remaining_debt is not None and cust_display:
+        lines.append(
+            f"📌 *Ragowar bashin {cust_display}:* {_naira(new_result.customer_remaining_debt)}"
+        )
+    lines.extend(["", "_Aika *SOKE* idan har yanzu akwai kuskure._"])
+    return "\n".join(lines)
+
+
+def format_send_reminder_help(
+    debtors: list[DebtorItem],
+    language: str = "ha",
+    public_base_url: Optional[str] = None,
+    shop_name: Optional[str] = None,
+) -> str:
+    """Explain how to send free 1-tap WhatsApp reminders from the trader's own number."""
+    mode = _lang_mode(language)
+    shop_suffix = f" — {shop_name}" if shop_name else ""
+
+    if not debtors:
+        if mode == "en":
+            return f"📩 *Debt Reminders{shop_suffix}*\n\n✅ Nobody owes you right now, so there are no reminders to send!"
+        if mode == "mixed":
+            return f"📩 *Debt Reminders{shop_suffix}*\n\n✅ Nobody owes you right now — babu wanda za a tura wa tunatarwa!"
+        return f"📩 *Tunatarwar Bashi{shop_suffix}*\n\n✅ Babu wanda ke da bashi a yanzu!"
+
+    if mode == "en":
+        lines = [
+            f"📩 *Send Free Debt Reminders{shop_suffix}*",
+            "",
+            "To keep reminders *100% free* and sent directly from your own WhatsApp, tap any customer's link below — the polite message is ready, just pick their chat and hit *Send*!",
+            "",
+        ]
+        for idx, d in enumerate(debtors[:15], start=1):
+            link = build_short_reminder_link(d, language="en", public_base_url=public_base_url)
+            lines.append(f"{idx}. *{d.customer_name}* — {_naira(d.balance)}")
+            lines.append(f"   📩 {link}")
+        return "\n".join(lines)
+
+    if mode == "mixed":
+        lines = [
+            f"📩 *Send Free Debt Reminders{shop_suffix}*",
+            "",
+            "Don tura tunatarwa *kyauta* daga WhatsApp dinka, tap any link below — an riga an rubuta sakon, just pick their chat and hit *Send*!",
+            "",
+        ]
+        for idx, d in enumerate(debtors[:15], start=1):
+            link = build_short_reminder_link(d, language="mixed", public_base_url=public_base_url)
+            lines.append(f"{idx}. *{d.customer_name}* — {_naira(d.balance)}")
+            lines.append(f"   📩 {link}")
+        return "\n".join(lines)
+
+    lines = [
+        f"📩 *Tura Tunatarwar Bashi Kyauta{shop_suffix}*",
+        "",
+        "Don tura tunatarwa *kyauta* daga lambar WhatsApp dinka, danna link din mutumin a kasa — an riga an shirya sakon, sai ka zabi sunan sa ka danna *Send* kawai!",
+        "",
+    ]
+    for idx, d in enumerate(debtors[:15], start=1):
+        link = build_short_reminder_link(d, language="ha", public_base_url=public_base_url)
+        lines.append(f"{idx}. *{d.customer_name}* — {_naira(d.balance)}")
+        lines.append(f"   📩 {link}")
+    return "\n".join(lines)
+
+
+def format_single_reminder_cta_body(debtor: DebtorItem, language: str = "ha") -> str:
+    """Friendly body above the native WhatsApp CTA button for a single debtor reminder."""
+    mode = _lang_mode(language)
+    if mode == "en":
+        return (
+            f"📩 *Ready to Remind {debtor.customer_name}*\n\n"
+            f"💵 *Balance Owed:* {_naira(debtor.balance)}\n\n"
+            "Tap the button below to open your pre-written reminder in WhatsApp — just pick their chat and hit *Send*!"
+        )
+    if mode == "mixed":
+        return (
+            f"📩 *Ready to Remind {debtor.customer_name}*\n\n"
+            f"💵 *Bashi:* {_naira(debtor.balance)}\n\n"
+            "Tap the button below don bude sakon tunatarwa a WhatsApp dinka — sai ka zabi sunan sa ka danna *Send*!"
+        )
+    return (
+        f"📩 *Tunatarwa ga {debtor.customer_name}*\n\n"
+        f"💵 *Ragowar Bashi:* {_naira(debtor.balance)}\n\n"
+        "Danna maballin da ke kasa don bude sakon tunatarwa a WhatsApp dinka — sai ka zabi sunan sa ka danna *Send*!"
+    )

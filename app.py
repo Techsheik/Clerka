@@ -1,4 +1,4 @@
-"""Clerka v0.5.0 — FastAPI WhatsApp Cloud API server with onboarding, plan gating, and Admin Panel."""
+"""Clerka v0.7.0 — FastAPI WhatsApp Cloud API server with itemized reports, multi-query, edit_last, drafts & Admin Panel."""
 
 from __future__ import annotations
 
@@ -22,10 +22,14 @@ from clerka.formatter import (
     format_ambiguous_debtor_prompt,
     format_daily_summary,
     format_debtor_list,
+    format_edit_confirmation,
+    format_follow_up_question,
     format_multi_entry_reply,
     format_onboarding_completed,
     format_pos_unsupported,
+    format_send_reminder_help,
     format_single_debtor_status,
+    format_single_reminder_cta_body,
     format_undo_reply,
     format_welcome_message,
     format_whatsapp_reply,
@@ -44,7 +48,7 @@ logger = logging.getLogger("clerka.app")
 
 app = FastAPI(
     title="Clerka WhatsApp Bookkeeping API",
-    version="0.6.1",
+    version="0.7.0",
     description="Voice-first Hausa/English bookkeeping assistant for Nigerian market traders.",
 )
 
@@ -241,6 +245,7 @@ def _execute_ledger_action(
     message_id: str,
     public_base_url: Optional[str] = None,
     owner_name: Optional[str] = None,
+    force_text: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Execute DB action (with monthly quota check for new logs) and return reply payload dict."""
     # Safety guardrail: never log a ₦0 debt_payment; if a customer name was mentioned, treat as debt check!
@@ -314,22 +319,35 @@ def _execute_ledger_action(
 
     if entry.intent == "query_summary":
         summary = ledger.get_daily_summary(sender, timeframe=entry.timeframe)
-        return {"kind": "text", "body": format_daily_summary(summary, language=entry.language)}
+        return {
+            "kind": "text",
+            "body": format_daily_summary(
+                summary, language=entry.language, include_items=entry.include_items
+            ),
+        }
 
-    if entry.intent == "query_debtors":
+    if entry.intent == "send_reminder":
         user = ledger.get_user(sender)
         shop_name = user.shop_name if user else None
         if entry.customer_name:
             debtor, has_record = ledger.get_customer_debt(sender, entry.customer_name)
             if has_record and debtor is not None and debtor.balance > 0:
-                body = format_single_debtor_status(
-                    entry.customer_name,
-                    debtor,
-                    has_record,
-                    language=entry.language,
-                    include_inline_link=False,
-                )
-                return {"kind": "cta", "body": body, **_cta_button_for_debtor(debtor, entry.language)}
+                if not force_text:
+                    body = format_single_reminder_cta_body(debtor, language=entry.language)
+                    return {
+                        "kind": "cta",
+                        "body": body,
+                        **_cta_button_for_debtor(debtor, entry.language),
+                    }
+                return {
+                    "kind": "text",
+                    "body": format_send_reminder_help(
+                        [debtor],
+                        language=entry.language,
+                        public_base_url=public_base_url,
+                        shop_name=shop_name,
+                    ),
+                }
             return {
                 "kind": "text",
                 "body": format_single_debtor_status(
@@ -337,7 +355,58 @@ def _execute_ledger_action(
                 ),
             }
         debtors = ledger.get_debtors(sender)
-        if len(debtors) == 1:
+        if len(debtors) == 1 and not force_text:
+            only = debtors[0]
+            body = format_single_reminder_cta_body(only, language=entry.language)
+            return {"kind": "cta", "body": body, **_cta_button_for_debtor(only, entry.language)}
+        return {
+            "kind": "text",
+            "body": format_send_reminder_help(
+                debtors,
+                language=entry.language,
+                public_base_url=public_base_url,
+                shop_name=shop_name,
+            ),
+        }
+
+    if entry.intent == "query_debtors":
+        user = ledger.get_user(sender)
+        shop_name = user.shop_name if user else None
+        if entry.customer_name:
+            debtor, has_record = ledger.get_customer_debt(sender, entry.customer_name)
+            if has_record and debtor is not None and debtor.balance > 0:
+                if not force_text:
+                    body = format_single_debtor_status(
+                        entry.customer_name,
+                        debtor,
+                        has_record,
+                        language=entry.language,
+                        include_inline_link=False,
+                    )
+                    return {
+                        "kind": "cta",
+                        "body": body,
+                        **_cta_button_for_debtor(debtor, entry.language),
+                    }
+                return {
+                    "kind": "text",
+                    "body": format_single_debtor_status(
+                        entry.customer_name,
+                        debtor,
+                        has_record,
+                        language=entry.language,
+                        include_inline_link=True,
+                        public_base_url=public_base_url,
+                    ),
+                }
+            return {
+                "kind": "text",
+                "body": format_single_debtor_status(
+                    entry.customer_name, debtor, has_record, language=entry.language
+                ),
+            }
+        debtors = ledger.get_debtors(sender)
+        if len(debtors) == 1 and not force_text:
             only = debtors[0]
             body = format_single_debtor_status(
                 only.customer_name,
@@ -360,6 +429,27 @@ def _execute_ledger_action(
     return {"kind": "text", "body": format_whatsapp_reply(entry)}
 
 
+def _is_loggable_entry(entry: LedgerEntry) -> bool:
+    return entry.intent in ("sale", "expense", "debt_payment") and (
+        entry.total_amount > 0 or entry.amount_paid > 0 or entry.balance_owed > 0
+    )
+
+
+def _is_meaningful_entry(entry: LedgerEntry) -> bool:
+    if _is_loggable_entry(entry):
+        return True
+    if entry.intent in ("sale", "expense", "debt_payment"):
+        return entry.intent == "debt_payment" and bool(entry.customer_name)
+    return entry.intent in (
+        "query_summary",
+        "query_debtors",
+        "send_reminder",
+        "undo",
+        "greeting",
+        "pos_unsupported",
+    )
+
+
 def _execute_ledger_batch(
     ledger: ClerkaLedger,
     sender: str,
@@ -369,9 +459,20 @@ def _execute_ledger_batch(
     owner_name: Optional[str] = None,
     incomplete_note: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Handle either 1 entry (normal path) or 2+ financial entries from a single voice note."""
+    """Handle 1 entry, 2+ financial entries, OR multi-query messages in a single WhatsApp reply."""
     if not entries:
         return None
+
+    loggable = [e for e in entries if _is_loggable_entry(e)]
+    meaningful = [e for e in entries if _is_meaningful_entry(e)]
+
+    # Pure missing-detail message (e.g. 'I sold two bags of rice today.') -> clean warm follow-up!
+    if not meaningful and incomplete_note:
+        return {
+            "kind": "text",
+            "body": format_follow_up_question(incomplete_note, language=entries[0].language),
+        }
+
     if len(entries) == 1:
         res = _execute_ledger_action(
             ledger, sender, entries[0], message_id, public_base_url, owner_name
@@ -380,48 +481,157 @@ def _execute_ledger_batch(
             res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
         return res
 
-    # Filter out accidental ₦0 entries inside a multi-entry batch
-    loggable = [
-        e
-        for e in entries
-        if e.intent in ("sale", "expense", "debt_payment")
-        and (e.total_amount > 0 or e.amount_paid > 0 or e.balance_owed > 0)
-    ]
-    if len(loggable) <= 1:
-        target = loggable[0] if loggable else entries[0]
+    # Multi-entry financial logging (2+ sales/expenses/debt payments in one voice note)
+    if len(loggable) >= 2 and len(loggable) == len(meaningful):
+        quota_check = ledger.check_user_access(
+            sender, owner_name=owner_name, check_monthly_limit=True
+        )
+        if not quota_check.allowed:
+            return {
+                "kind": "text",
+                "body": format_access_denied(quota_check, language=loggable[0].language),
+            }
+
+        recorded: list[tuple[LedgerEntry, Any]] = []
+        for idx, entry in enumerate(loggable):
+            sub_id = message_id if idx == 0 else f"{message_id}#{idx}"
+            res = ledger.record_entry(
+                sender, entry, whatsapp_message_id=sub_id, owner_name=owner_name
+            )
+            if not res.already_processed:
+                recorded.append((entry, res))
+
+        if not recorded:
+            return None
+        return {
+            "kind": "text",
+            "body": format_multi_entry_reply(
+                recorded, language=loggable[0].language, incomplete_note=incomplete_note
+            ),
+        }
+
+    # Single meaningful action among mixed entries
+    if len(meaningful) == 1:
         res = _execute_ledger_action(
-            ledger, sender, target, message_id, public_base_url, owner_name
+            ledger, sender, meaningful[0], message_id, public_base_url, owner_name
         )
         if res and res["kind"] == "text" and incomplete_note:
             res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
         return res
 
-    quota_check = ledger.check_user_access(
-        sender, owner_name=owner_name, check_monthly_limit=True
+    # Multi-query / mixed-intent combiner (e.g., 'List what I sold yesterday AND who owes me') -> 1 reply!
+    if len(meaningful) >= 2:
+        bodies: list[str] = []
+        for idx, entry in enumerate(meaningful):
+            sub_id = message_id if idx == 0 else f"{message_id}#{idx}"
+            res = _execute_ledger_action(
+                ledger,
+                sender,
+                entry,
+                sub_id,
+                public_base_url,
+                owner_name,
+                force_text=True,
+            )
+            if res and res.get("body"):
+                bodies.append(res["body"])
+        if not bodies:
+            return None
+        combined = "\n\n───────────────\n\n".join(bodies)
+        if incomplete_note:
+            combined = f"{combined}\n\n💬 _{incomplete_note}_"
+        return {"kind": "text", "body": combined}
+
+    return _execute_ledger_action(
+        ledger, sender, entries[0], message_id, public_base_url, owner_name
     )
-    if not quota_check.allowed:
+
+
+def _apply_edit_last(
+    ledger: ClerkaLedger,
+    brain: Any,
+    sender: str,
+    edit_entry: LedgerEntry,
+    correction_text: str,
+    message_id: str,
+    owner_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Edit the trader's most recent entry in 1 step (undo old + log corrected entry)."""
+    last_tx = ledger.get_last_transaction(sender)
+    if last_tx is None:
+        if edit_entry.language == "en":
+            return {
+                "kind": "text",
+                "body": "ℹ️ *Nothing to Edit*\n\nYou have no recent entry to update.",
+            }
         return {
             "kind": "text",
-            "body": format_access_denied(quota_check, language=loggable[0].language),
+            "body": "ℹ️ *Babu abin gyarawa*\n\nBabu rubutun baya da za a gyara.",
         }
 
-    recorded: list[tuple[LedgerEntry, Any]] = []
-    for idx, entry in enumerate(loggable):
-        sub_id = message_id if idx == 0 else f"{message_id}#{idx}"
-        res = ledger.record_entry(
-            sender, entry, whatsapp_message_id=sub_id, owner_name=owner_name
-        )
-        if not res.already_processed:
-            recorded.append((entry, res))
+    correction_prompt = (
+        "The trader wants to EDIT/CORRECT their most recent bookkeeping entry.\n"
+        f"PREVIOUS ENTRY: intent={last_tx.intent}, item={last_tx.item}, "
+        f"quantity={last_tx.quantity}, unit={last_tx.unit}, "
+        f"total_amount={last_tx.total_amount}, amount_paid={last_tx.amount_paid}, "
+        f"balance_owed={last_tx.balance_owed}, customer_name={last_tx.customer_name}, "
+        f"payment_method={last_tx.payment_method}.\n"
+        f"TRADER CORRECTION: {correction_text}\n"
+        "Return ONE complete corrected LedgerEntry (with intent='sale', 'expense', or 'debt_payment', "
+        "NEVER 'edit_last' or 'undo') applying the trader's correction while keeping unchanged fields "
+        "from the previous entry. Recalculate total_amount/amount_paid/balance_owed accurately "
+        "(e.g., if previous was 10 cartons Parle G at 100,000 paid in full and correction says 'it 15k each', "
+        "return sale of 10 cartons Parle G with total_amount=150000, amount_paid=150000, balance_owed=0). "
+        f"Keep language='{edit_entry.language}'."
+    )
 
-    if not recorded:
-        return None
-    return {
-        "kind": "text",
-        "body": format_multi_entry_reply(
-            recorded, language=loggable[0].language, incomplete_note=incomplete_note
-        ),
-    }
+    corrected: Optional[LedgerEntry] = None
+    try:
+        if type(brain).__name__ == "ClerkaBrain":
+            batch = brain.parse_text_batch_result(correction_prompt)
+            if batch.entries:
+                corrected = batch.entries[0]
+        elif hasattr(brain, "parse_text_batch_result"):
+            batch = brain.parse_text_batch_result(correction_prompt)
+            if batch.entries:
+                corrected = batch.entries[0]
+        else:
+            corrected = brain.parse_text(correction_prompt)
+    except Exception as exc:
+        logger.warning("Edit-last correction parse failed: %s", exc)
+
+    if corrected is not None and _is_loggable_entry(corrected):
+        if corrected.intent == "debt_payment" and corrected.customer_name and corrected.amount_paid > 0:
+            ambiguous = ledger.find_ambiguous_debtors(sender, corrected.customer_name)
+            if ambiguous:
+                return {
+                    "kind": "text",
+                    "body": format_ambiguous_debtor_prompt(
+                        corrected.customer_name,
+                        corrected.amount_paid,
+                        ambiguous,
+                        language=edit_entry.language,
+                    ),
+                }
+        ledger.undo_last(sender)
+        new_res = ledger.record_entry(
+            sender, corrected, whatsapp_message_id=message_id, owner_name=owner_name
+        )
+        return {
+            "kind": "text",
+            "body": format_edit_confirmation(
+                last_tx, corrected, new_res, language=edit_entry.language
+            ),
+        }
+
+    # Safe fallback: remove the erroneous entry and ask them to re-send cleanly
+    undo_res = ledger.undo_last(sender)
+    undo_body = format_undo_reply(undo_res, language=edit_entry.language)
+    if edit_entry.language == "en":
+        hint = "_Please send the corrected entry and I'll log it right away._"
+    else:
+        hint = "_Don Allah tura sabon rubutun daidai, zan rubuta yanzu._"
+    return {"kind": "text", "body": f"{undo_body}\n\n{hint}"}
 
 
 async def process_incoming_message(
@@ -471,6 +681,7 @@ async def process_incoming_message(
                 greeting_lang,
                 needs_shop,
             )
+            await asyncio.to_thread(ledger.set_pending_draft, sender, None)
             await wa.send_text_message(
                 to=sender,
                 body=format_welcome_message(
@@ -501,7 +712,8 @@ async def process_incoming_message(
             )
             return
 
-        # 5. Parse voice note or text message (supports 1 or multiple transactions in one breath!)
+        # 5. Parse voice note or text message (supports pending draft follow-ups, multi-entry & multi-query!)
+        pending_draft = await asyncio.to_thread(ledger.get_active_pending_draft, sender)
         entries: list[LedgerEntry] = []
         incomplete_note: Optional[str] = None
         if msg_type == "audio":
@@ -512,9 +724,17 @@ async def process_incoming_message(
                 return
             audio_bytes, mime_type = await wa.download_media(media_id)
             brain = get_brain()
+            audio_context: Optional[str] = None
+            if pending_draft:
+                audio_context = (
+                    f"EARLIER INCOMPLETE MESSAGE: {pending_draft}\n"
+                    "If the trader's new voice note gives the missing price, quantity, or customer for "
+                    "the earlier message, combine them into one complete bookkeeping entry (do not double-count). "
+                    "If the voice note is a completely unrelated topic/question, ignore the earlier message."
+                )
             if type(brain).__name__ == "ClerkaBrain":
                 batch = await asyncio.to_thread(
-                    brain.parse_audio_batch_result, audio_bytes, mime_type
+                    brain.parse_audio_batch_result, audio_bytes, mime_type, audio_context
                 )
                 entries = batch.entries
                 incomplete_note = batch.incomplete_note
@@ -528,15 +748,31 @@ async def process_incoming_message(
                 return
             shortcut = _match_text_shortcut(text_body, user_lang)
             if shortcut is not None:
+                if pending_draft:
+                    await asyncio.to_thread(ledger.set_pending_draft, sender, None)
                 entries = [shortcut]
             else:
                 brain = get_brain()
+                parse_input = text_body
+                if pending_draft:
+                    parse_input = (
+                        f"EARLIER INCOMPLETE MESSAGE: {pending_draft}\n"
+                        f"TRADER FOLLOW-UP: {text_body}\n"
+                        "If the follow-up provides the missing price, quantity, or customer for the "
+                        "earlier message, combine them into the complete bookkeeping entry (do not "
+                        "double-count if the follow-up repeats the item). If the follow-up is a "
+                        "different topic or question, ignore the earlier message."
+                    )
                 if type(brain).__name__ == "ClerkaBrain":
-                    batch = await asyncio.to_thread(brain.parse_text_batch_result, text_body)
+                    batch = await asyncio.to_thread(brain.parse_text_batch_result, parse_input)
+                    entries = batch.entries
+                    incomplete_note = batch.incomplete_note
+                elif hasattr(brain, "parse_text_batch_result"):
+                    batch = await asyncio.to_thread(brain.parse_text_batch_result, parse_input)
                     entries = batch.entries
                     incomplete_note = batch.incomplete_note
                 else:
-                    entries = [await asyncio.to_thread(brain.parse_text, text_body)]
+                    entries = [await asyncio.to_thread(brain.parse_text, parse_input)]
 
         else:
             if user_lang == "en":
@@ -551,27 +787,64 @@ async def process_incoming_message(
         if entries:
             for e in entries:
                 logger.info(
-                    "Parsed [%s] intent=%s lang=%s tf=%s ch=%s total=%s paid=%s bashi=%s customer=%s",
+                    "Parsed [%s] intent=%s lang=%s tf=%s items=%s ch=%s total=%s paid=%s bashi=%s customer=%s",
                     message_id,
                     e.intent,
                     e.language,
                     e.timeframe,
+                    e.include_items,
                     e.effective_payment_channel,
                     e.total_amount,
                     e.amount_paid,
                     e.balance_owed,
                     e.customer_name,
                 )
-            reply = await asyncio.to_thread(
-                _execute_ledger_batch,
-                ledger,
-                sender,
-                entries,
-                message_id,
-                public_base_url,
-                owner_name,
-                incomplete_note,
-            )
+
+            # 1-step edit_last flow (e.g., 'Oh I made a mistake, it 15k each')
+            edit_entry = next((e for e in entries if e.intent == "edit_last"), None)
+            if edit_entry is not None:
+                if pending_draft:
+                    await asyncio.to_thread(ledger.set_pending_draft, sender, None)
+                correction_text = text_body if msg_type == "text" else (edit_entry.transcript or "")
+                reply = await asyncio.to_thread(
+                    _apply_edit_last,
+                    ledger,
+                    get_brain(),
+                    sender,
+                    edit_entry,
+                    correction_text,
+                    message_id,
+                    owner_name,
+                )
+            else:
+                # Manage pending_draft memory cleanly
+                meaningful = [e for e in entries if _is_meaningful_entry(e)]
+                raw_source = text_body if msg_type == "text" else (entries[0].transcript or "")
+                if incomplete_note:
+                    if not meaningful:
+                        new_draft = f"{pending_draft} | {raw_source}" if pending_draft else raw_source
+                        await asyncio.to_thread(ledger.set_pending_draft, sender, new_draft)
+                    else:
+                        # Some entries already logged; only remember the remaining unlogged follow-up!
+                        await asyncio.to_thread(
+                            ledger.set_pending_draft,
+                            sender,
+                            f"Unlogged item still needing details (Clerka asked: {incomplete_note})",
+                        )
+                elif pending_draft:
+                    await asyncio.to_thread(ledger.set_pending_draft, sender, None)
+
+                reply = await asyncio.to_thread(
+                    _execute_ledger_batch,
+                    ledger,
+                    sender,
+                    entries,
+                    message_id,
+                    public_base_url,
+                    owner_name,
+                    incomplete_note,
+                )
+
             if reply:
                 if reply["kind"] == "cta":
                     await wa.send_cta_url_message(
@@ -616,7 +889,7 @@ def _detect_public_base_url(request: Request) -> Optional[str]:
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {"service": "Clerka", "status": "ok", "version": "0.6.1"}
+    return {"service": "Clerka", "status": "ok", "version": "0.7.0"}
 
 
 @app.get("/r/{debt_id}")
@@ -710,7 +983,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "clerka",
-        "version": "0.6.1",
+        "version": "0.7.0",
         "whatsapp_configured": wa.is_configured,
         "database_backend": ledger.engine.dialect.name,
     }

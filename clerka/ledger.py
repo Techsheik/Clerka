@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -80,6 +80,7 @@ class DailySummary:
     transfer_pos_collected: int = 0
     timeframe: str = "today"
     shop_name: Optional[str] = None
+    items: list[dict] = field(default_factory=list)
 
     @property
     def net_cash_in_hand(self) -> int:
@@ -206,6 +207,46 @@ class ClerkaLedger:
             user.onboarding_step = "completed"
             session.commit()
             return user
+
+    def set_pending_draft(self, phone: str, draft_text: Optional[str]) -> None:
+        """Save or clear a short incomplete message awaiting a follow-up price/detail."""
+        with self.session_factory() as session:
+            user = session.get(User, phone)
+            if user is None:
+                return
+            user.pending_draft = draft_text.strip()[:500] if draft_text else None
+            user.pending_draft_at = datetime.now(timezone.utc) if draft_text else None
+            session.commit()
+
+    def get_active_pending_draft(self, phone: str, max_age_minutes: int = 15) -> Optional[str]:
+        """Return the trader's pending incomplete draft if saved within max_age_minutes."""
+        with self.session_factory() as session:
+            user = session.get(User, phone)
+            if user is None or not user.pending_draft or not user.pending_draft_at:
+                return None
+            saved_at = user.pending_draft_at
+            if saved_at.tzinfo is None:
+                saved_at = saved_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - saved_at > timedelta(minutes=max_age_minutes):
+                user.pending_draft = None
+                user.pending_draft_at = None
+                session.commit()
+                return None
+            return user.pending_draft
+
+    def get_last_transaction(self, user_phone: str) -> Optional[Transaction]:
+        """Return the trader's most recent active (non-cancelled) transaction."""
+        with self.session_factory() as session:
+            stmt = (
+                select(Transaction)
+                .where(
+                    Transaction.user_phone == user_phone,
+                    Transaction.is_cancelled == False,  # noqa: E712
+                )
+                .order_by(desc(Transaction.id))
+                .limit(1)
+            )
+            return session.execute(stmt).scalar_one_or_none()
 
     def check_user_access(
         self,
@@ -485,11 +526,15 @@ class ClerkaLedger:
             start_utc, end_utc, date_label = self._period_utc_window(
                 timeframe=timeframe, now_wat=now_wat
             )
-            stmt = select(Transaction).where(
-                Transaction.user_phone == user_phone,
-                Transaction.is_cancelled == False,  # noqa: E712
-                Transaction.created_at >= start_utc,
-                Transaction.created_at < end_utc,
+            stmt = (
+                select(Transaction)
+                .where(
+                    Transaction.user_phone == user_phone,
+                    Transaction.is_cancelled == False,  # noqa: E712
+                    Transaction.created_at >= start_utc,
+                    Transaction.created_at < end_utc,
+                )
+                .order_by(Transaction.id)
             )
             rows = session.execute(stmt).scalars().all()
 
@@ -509,6 +554,21 @@ class ClerkaLedger:
                 if r.payment_method not in ("transfer", "pos")
             )
 
+            item_list = [
+                {
+                    "intent": r.intent,
+                    "item": r.item,
+                    "quantity": r.quantity,
+                    "unit": r.unit,
+                    "total_amount": r.total_amount,
+                    "amount_paid": r.amount_paid,
+                    "balance_owed": r.balance_owed,
+                    "customer_name": r.customer_name,
+                    "payment_method": r.payment_method,
+                }
+                for r in rows
+            ]
+
             return DailySummary(
                 date_label=date_label,
                 sales_count=len(sales),
@@ -522,6 +582,7 @@ class ClerkaLedger:
                 transfer_pos_collected=transfer_pos,
                 timeframe=timeframe,
                 shop_name=shop_name,
+                items=item_list,
             )
 
     def get_debtors(self, user_phone: str) -> list[DebtorItem]:

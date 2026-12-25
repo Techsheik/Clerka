@@ -110,18 +110,29 @@ class ClerkaBrain:
 
         raise RuntimeError(f"All models failed: {last_error}")
 
-    def parse_audio_batch_result(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> LedgerBatch:
+    def parse_audio_batch_result(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+        context_hint: Optional[str] = None,
+    ) -> LedgerBatch:
         """Transcribe and extract a LedgerBatch (entries + optional incomplete_note) from audio."""
         clean_mime = mime_type.split(";")[0].strip().lower() or "audio/ogg"
         if clean_mime == "audio/opus":
             clean_mime = "audio/ogg"
         audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
+        prompt_text = (
+            "Listen to this trader's voice note and extract all distinct bookkeeping entries in JSON."
+        )
+        if context_hint:
+            prompt_text = f"{context_hint}\n\n{prompt_text}"
+
         return self._run_batch_interaction(
             [
                 {
                     "type": "text",
-                    "text": "Listen to this trader's voice note and extract all distinct bookkeeping entries in JSON.",
+                    "text": prompt_text,
                 },
                 {
                     "type": "audio",

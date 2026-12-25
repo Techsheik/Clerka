@@ -52,6 +52,10 @@ class User(Base):
     onboarding_step: Mapped[str] = mapped_column(
         String(32), default="completed"
     )  # awaiting_shop_name | completed
+    pending_draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_draft_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -140,6 +144,8 @@ def _ensure_user_columns(engine: Engine) -> None:
         ("monthly_limit", f"INTEGER DEFAULT {DEFAULT_TRIAL_LIMIT}"),
         ("plan_expires_at", ts_type),
         ("onboarding_step", "VARCHAR(32) DEFAULT 'completed'"),
+        ("pending_draft", "TEXT"),
+        ("pending_draft_at", ts_type),
     ]
 
     with engine.begin() as conn:

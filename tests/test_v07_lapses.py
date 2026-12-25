@@ -1,0 +1,476 @@
+"""Automated tests for all 5 Clerka v0.7.0 UX fixes from live WhatsApp testing."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import app as clerka_app
+from clerka.formatter import format_daily_summary
+from clerka.ledger import ClerkaLedger
+from clerka.schema import LedgerBatch, LedgerEntry
+
+
+class FakeWhatsApp:
+    def __init__(self) -> None:
+        self.sent_texts: list[dict[str, Any]] = []
+        self.sent_ctas: list[dict[str, Any]] = []
+
+    async def mark_as_read(self, message_id: str) -> None:
+        return None
+
+    async def send_text_message(
+        self, to: str, body: str, reply_to_message_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        self.sent_texts.append({"to": to, "body": body, "reply_to": reply_to_message_id})
+        return {"ok": True}
+
+    async def send_cta_url_message(
+        self,
+        to: str,
+        body: str,
+        button_text: str,
+        url: str,
+        footer: Optional[str] = None,
+        reply_to_message_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        self.sent_ctas.append(
+            {
+                "to": to,
+                "body": body,
+                "button_text": button_text,
+                "url": url,
+                "footer": footer,
+                "reply_to": reply_to_message_id,
+            }
+        )
+        return {"ok": True}
+
+
+class SequenceBrain:
+    """Test double that returns pre-scripted LedgerBatch responses and records prompts."""
+
+    def __init__(self, responses: list[LedgerBatch]) -> None:
+        self.responses = list(responses)
+        self.prompts: list[str] = []
+
+    def parse_text_batch_result(self, message: str) -> LedgerBatch:
+        self.prompts.append(message)
+        return self.responses.pop(0)
+
+
+def _setup_env(tmp_db: Path, brain: SequenceBrain) -> tuple[ClerkaLedger, FakeWhatsApp]:
+    if tmp_db.exists():
+        tmp_db.unlink()
+    ledger = ClerkaLedger(database_url=f"sqlite:///{tmp_db}")
+    wa = FakeWhatsApp()
+    clerka_app._ledger = ledger
+    clerka_app._wa_client = wa
+    clerka_app._brain = brain
+    return ledger, wa
+
+
+def _cleanup(ledger: Optional[ClerkaLedger], tmp_db: Path) -> None:
+    if ledger is not None:
+        ledger.engine.dispose()
+    if tmp_db.exists():
+        tmp_db.unlink()
+
+
+def _text_msg(sender: str, msg_id: str, body: str) -> dict[str, Any]:
+    return {
+        "from": sender,
+        "id": msg_id,
+        "type": "text",
+        "text": {"body": body},
+        "_profile_name": "Abdallah",
+    }
+
+
+def test_1_itemized_summary() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_items.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        if tmp_db.exists():
+            tmp_db.unlink()
+        ledger = ClerkaLedger(database_url=f"sqlite:///{tmp_db}")
+        phone = "2347081127005"
+        ledger.complete_shop_onboarding(phone, "Tekshek Provision shop", "Abdallah")
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Rice",
+                quantity=2,
+                unit="bags",
+                total_amount=60000,
+                amount_paid=60000,
+                balance_owed=0,
+                language="en",
+                confidence="high",
+                transcript="Sold 2 bags of rice 30k each",
+            ),
+            whatsapp_message_id="m1",
+        )
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Red oil",
+                quantity=4,
+                unit="gallons",
+                total_amount=40000,
+                amount_paid=20000,
+                balance_owed=20000,
+                customer_name="Haruna Yusuf",
+                language="en",
+                confidence="high",
+                transcript="4 gallons red oil 10k each Haruna paid 20k",
+            ),
+            whatsapp_message_id="m2",
+        )
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="expense",
+                item="Generator fuel",
+                total_amount=10000,
+                amount_paid=10000,
+                language="en",
+                confidence="high",
+                transcript="Bought fuel 10k",
+            ),
+            whatsapp_message_id="m3",
+        )
+
+        summary = ledger.get_daily_summary(phone, timeframe="today")
+        assert len(summary.items) == 3
+
+        plain = format_daily_summary(summary, language="en", include_items=False)
+        assert "Rice (2 bags)" not in plain
+        assert "₦100,000" in plain
+
+        itemized = format_daily_summary(summary, language="en", include_items=True)
+        assert "1. 🛍️ *Rice (2 bags)* — ₦60,000" in itemized
+        assert "2. 🛍️ *Red oil (4 gallons)* — ₦40,000 (Owed: ₦20,000 — Haruna Yusuf)" in itemized
+        assert "3. 💸 *Expense:* Generator fuel — ₦10,000" in itemized
+        assert "Total Sales:* ₦100,000 (2)" in itemized
+        print("PASS: test_1_itemized_summary")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_2_multi_query_single_reply() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_multiquery.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="query_summary",
+                            timeframe="today",
+                            include_items=True,
+                            language="en",
+                            confidence="high",
+                            transcript="List what I sold today and tell me who owes me",
+                        ),
+                        LedgerEntry(
+                            intent="query_debtors",
+                            language="en",
+                            confidence="high",
+                            transcript="List what I sold today and tell me who owes me",
+                        ),
+                    ]
+                )
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+        ledger.complete_shop_onboarding(phone, "Tekshek Provision shop", "Abdallah")
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Toothbrush",
+                quantity=2,
+                unit="pieces",
+                total_amount=400,
+                amount_paid=0,
+                balance_owed=400,
+                customer_name="Saleh",
+                language="en",
+                confidence="high",
+                transcript="Saleh collected 2 toothbrush 200 each",
+            ),
+            whatsapp_message_id="m_saleh",
+        )
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_q", "Give me list of what I sold today and who is owing me"),
+                public_base_url="https://clerka.vercel.app",
+            )
+        )
+
+        assert len(wa.sent_texts) == 1, f"Expected 1 combined reply, got {len(wa.sent_texts)}"
+        body = wa.sent_texts[0]["body"]
+        assert "Toothbrush (2 pieces)" in body
+        assert "₦400" in body
+        assert "Saleh" in body
+        assert "Debtor List" in body or "Debt Check" in body
+        assert "───────────────" in body
+        print("PASS: test_2_multi_query_single_reply")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_3_smart_edit_last_one_step() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_edit.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="sale",
+                            item="Parle G biscuit",
+                            quantity=10,
+                            unit="cartons",
+                            total_amount=100000,
+                            amount_paid=100000,
+                            balance_owed=0,
+                            language="en",
+                            confidence="high",
+                            transcript="10 cartons of parle G biscuit ..100k total",
+                        )
+                    ]
+                ),
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="edit_last",
+                            language="en",
+                            confidence="high",
+                            transcript="Oh I made a mistake, it 15k each",
+                        )
+                    ]
+                ),
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="sale",
+                            item="Parle G biscuit",
+                            quantity=10,
+                            unit="cartons",
+                            total_amount=150000,
+                            amount_paid=150000,
+                            balance_owed=0,
+                            language="en",
+                            confidence="high",
+                            transcript="Parle G biscuit 10 cartons 15k each",
+                        )
+                    ]
+                ),
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_1", "10 cartons of parle G biscuit ..100k total")
+            )
+        )
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_2", "Oh I made a mistake, it 15k each")
+            )
+        )
+
+        assert len(wa.sent_texts) == 2
+        edit_reply = wa.sent_texts[1]["body"]
+        assert "Entry Updated" in edit_reply
+        assert "~Parle G biscuit (10 cartons) — ₦100,000~" in edit_reply
+        assert "₦150,000" in edit_reply
+        assert "PREVIOUS ENTRY:" in brain.prompts[2]
+        assert "Parle G biscuit" in brain.prompts[2]
+        summary = ledger.get_daily_summary(phone, timeframe="today")
+        assert summary.sales_count == 1
+        assert summary.total_sales == 150000
+        print("PASS: test_3_smart_edit_last_one_step")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_4_pending_draft_and_clean_followup() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_draft.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="unknown",
+                            item="Rice",
+                            quantity=2,
+                            unit="bags",
+                            language="en",
+                            confidence="high",
+                            transcript="I sold two bag of rice today.",
+                        )
+                    ],
+                    incomplete_note="How much were the two bags of rice?",
+                ),
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="sale",
+                            item="Rice",
+                            quantity=2,
+                            unit="bags",
+                            total_amount=60000,
+                            amount_paid=60000,
+                            balance_owed=0,
+                            language="en",
+                            confidence="high",
+                            transcript="I sold two bags of rice at 30k each",
+                        )
+                    ]
+                ),
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_d1", "I sold two bag of rice today.")
+            )
+        )
+        assert len(wa.sent_texts) == 1
+        first_reply = wa.sent_texts[0]["body"]
+        assert "Didn't Catch That" not in first_reply, f"Should drop Didn't Catch That: {first_reply}"
+        assert "How much were the two bags of rice?" in first_reply
+        assert ledger.get_active_pending_draft(phone) == "I sold two bag of rice today."
+
+        asyncio.run(
+            clerka_app.process_incoming_message(_text_msg(phone, "m_d2", "30k each"))
+        )
+        assert len(wa.sent_texts) == 2
+        assert "EARLIER INCOMPLETE MESSAGE: I sold two bag of rice today." in brain.prompts[1]
+        assert "TRADER FOLLOW-UP: 30k each" in brain.prompts[1]
+        assert ledger.get_active_pending_draft(phone) is None
+        assert "Sale Logged" in wa.sent_texts[1]["body"]
+        assert "₦60,000" in wa.sent_texts[1]["body"]
+        print("PASS: test_4_pending_draft_and_clean_followup")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+def test_5_send_reminder_intent() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_remind.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="send_reminder",
+                            language="en",
+                            confidence="high",
+                            transcript="Send reminder to them",
+                        )
+                    ]
+                ),
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="send_reminder",
+                            customer_name="Malam Haruna",
+                            language="en",
+                            confidence="high",
+                            transcript="Remind Malam Haruna",
+                        )
+                    ]
+                ),
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+        ledger.complete_shop_onboarding(phone, "Tekshek Provision shop", "Abdallah")
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Sugar",
+                total_amount=100000,
+                amount_paid=0,
+                balance_owed=100000,
+                customer_name="Malam Haruna",
+                language="en",
+                confidence="high",
+                transcript="Malam Haruna sugar 100k credit",
+            ),
+            whatsapp_message_id="m_h1",
+        )
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                item="Oil",
+                total_amount=20000,
+                amount_paid=0,
+                balance_owed=20000,
+                customer_name="Haruna Yusuf",
+                language="en",
+                confidence="high",
+                transcript="Haruna Yusuf oil 20k credit",
+            ),
+            whatsapp_message_id="m_h2",
+        )
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_r1", "Send reminder to them"),
+                public_base_url="https://clerka.vercel.app",
+            )
+        )
+        assert len(wa.sent_texts) == 1
+        r1 = wa.sent_texts[0]["body"]
+        assert "Didn't Catch That" not in r1
+        assert "100% free" in r1
+        assert "Malam Haruna" in r1
+        assert "Haruna Yusuf" in r1
+
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_r2", "Remind Malam Haruna"),
+                public_base_url="https://clerka.vercel.app",
+            )
+        )
+        assert len(wa.sent_ctas) == 1
+        assert "Malam Haruna" in wa.sent_ctas[0]["body"]
+        assert wa.sent_ctas[0]["url"].startswith("https://wa.me/")
+        print("PASS: test_5_send_reminder_intent")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
+if __name__ == "__main__":
+    test_1_itemized_summary()
+    test_2_multi_query_single_reply()
+    test_3_smart_edit_last_one_step()
+    test_4_pending_draft_and_clean_followup()
+    test_5_send_reminder_intent()
+    print("\nALL 5 v0.7.0 TESTS PASSED!")

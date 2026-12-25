@@ -25,14 +25,18 @@ Key Hausa bookkeeping phrases:
 - DEBT REPAYMENT ("debt_payment"): ONLY when the trader states a customer actually paid/brought money (e.g., "ya kawo 30k", "ya biya bashin sa 20k", "Malam Bala paid 30,000").
   - Put the amount repaid in amount_paid (and total_amount). Put remaining balance in balance_owed ONLY if the trader explicitly states how much is still left; otherwise 0.
   - CRITICAL: If the trader is ASKING A QUESTION about whether someone paid or how much someone owes (e.g., "Has Malam Bala paid his debt?", "Have Malam Bala paid?", "Shin Malam Bala ya biya bashi?", "How much does Hajiya Fatima owe?"), that is NOT "debt_payment" — it MUST be "query_debtors" with customer_name set to that person's name!
-- QUERIES:
-  - "query_summary": Asking for sales/profit/summary. Set `timeframe` carefully:
-    - "today": "Yau nawa na samu?", "Summary", "How much did I make today?", "Lissafin yau"
-    - "yesterday": "Jiya nawa na samu?", "Yesterday's summary", "How much did I sell yesterday?", "Lissafin jiya"
-    - "this_week": "Wannan satin nawa na samu?", "This week summary", "Weekly report", "Lissafin mako"
-    - "this_month": "Wannan watan nawa na samu?", "This month summary", "Monthly report", "Lissafin wata"
-  - "query_debtors": "Su waye ke da bashi?", "Debtors", "Who owes me?", "Masu bashi", OR any question checking a specific customer's debt ("Has Malam Bala paid?", "Nawa Malam Bala yake bi?") — set customer_name when asking about a specific person, or null when asking for everyone.
-- UNDO ("undo"): "undo", "cancel", "soke", "goge", "goge shi", "soke shi", "kuskure ne", "delete last".
+- QUERIES (IMPORTANT: if the trader asks MULTIPLE questions in one message — e.g., "Give me the list of what I sold yesterday and their prices, and tell me who is owing me" — return TWO entries in `entries`: one `query_summary` with `include_items=true` AND one `query_debtors`!):
+  - "query_summary": Asking for sales/profit/summary OR an itemized list of what was sold.
+    - Set `include_items=true` whenever they ask WHAT was sold/bought, ask for the list, or ask for individual prices (e.g., "What did they buy yesterday?", "Give me the list of what I sold today and their prices", "Menene na sayar jiya?").
+    - Set `timeframe` carefully:
+      - "today": "Yau nawa na samu?", "Summary", "How much did I make today?", "Lissafin yau"
+      - "yesterday": "Jiya nawa na samu?", "Yesterday's summary", "What did they buy yesterday?", "Lissafin jiya"
+      - "this_week": "Wannan satin nawa na samu?", "This week summary", "Weekly report", "Lissafin mako"
+      - "this_month": "Wannan watan nawa na samu?", "This month summary", "Monthly report", "Lissafin wata"
+  - "query_debtors": "Su waye ke da bashi?", "Debtors", "Who owes me?", "Who is owing us?", "Masu bashi", OR any question checking a specific customer's debt ("Has Malam Bala paid?", "Nawa Malam Bala yake bi?") — set customer_name when asking about a specific person, or null when asking for everyone.
+- SEND REMINDER ("send_reminder"): If the trader asks Clerka to send debt reminders ("Send reminder to them", "Remind them", "Remind Malam Haruna", "Aika musu tunatarwa") -> intent="send_reminder", set customer_name if they named a specific person or null for all debtors.
+- UNDO ("undo"): Pure cancellation with NO corrected value ("undo", "cancel", "soke", "goge", "goge shi", "soke shi", "delete last").
+- EDIT LAST ("edit_last"): When the trader says they made a mistake AND gives a correction for the previous entry (e.g., "Oh I made a mistake, it's 15k each", "Sorry it was 28,000 not 25,000", "Kuskure ne, dubu goma sha biyar kowanne ne", "Actually he paid 30k") -> intent="edit_last" (do NOT use "undo" when they provide the new price/correction!).
 
 ### Common Northern Nigerian Market Vocabulary (Watch for Phonetic Lookalikes!)
 - "man fetur" / "man fetir" / "mai" = petrol/fuel (commonly used with "generator", e.g., "man fetur na generator" — do NOT mishear "man fetur" as "maintenance"!).
