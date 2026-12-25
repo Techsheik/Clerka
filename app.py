@@ -71,6 +71,12 @@ class AdminShopUpdate(BaseModel):
     monthly_limit: Optional[int] = None
 
 
+class AdminInviteRequest(BaseModel):
+    phone: str
+    template_name: str = "hello_world"
+    language_code: str = "en_US"
+
+
 def get_brain() -> ClerkaBrain:
     global _brain
     if _brain is None:
@@ -506,6 +512,33 @@ async def admin_upsert_shop(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/admin/shops/invite")
+async def admin_invite_shop(
+    body: AdminInviteRequest, x_admin_key: Optional[str] = Header(default=None)
+) -> dict[str, Any]:
+    """Send Meta's starter hello_world template to pop Clerka into a new pilot shop's WhatsApp."""
+    _verify_admin_key(x_admin_key)
+    from clerka.ledger import normalize_phone
+
+    clean_phone = normalize_phone(body.phone)
+    if not clean_phone:
+        raise HTTPException(status_code=400, detail="Valid phone number is required")
+
+    wa = get_whatsapp_client()
+    try:
+        res = await wa.send_template_message(
+            to=clean_phone,
+            template_name=body.template_name,
+            language_code=body.language_code,
+        )
+        return {"status": "sent", "phone": clean_phone, "meta_response": res}
+    except Exception as exc:
+        detail = str(exc)
+        if hasattr(exc, "response") and getattr(exc, "response") is not None:
+            detail = f"{detail} | {exc.response.text}"
+        raise HTTPException(status_code=502, detail=detail)
 
 
 @app.get("/health")

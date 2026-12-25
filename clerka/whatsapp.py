@@ -179,6 +179,35 @@ class WhatsAppClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def send_template_message(
+        self,
+        to: str,
+        template_name: str = "hello_world",
+        language_code: str = "en_US",
+    ) -> dict:
+        """Send a pre-approved Meta template (e.g., hello_world) to open a chat with a new shop."""
+        if not self.is_configured:
+            raise RuntimeError(
+                "WhatsApp credentials missing. Set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID."
+            )
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "template",
+            "template": {
+                "name": template_name,
+                "language": {"code": language_code},
+            },
+        }
+        resp = await self._client().post(
+            f"{self.base_url}/{self.phone_number_id}/messages",
+            headers=self._headers(),
+            json=payload,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def mark_as_read(self, message_id: str) -> None:
         """Send blue read-receipt ticks + native WhatsApp 'typing...' indicator immediately."""
         if not self.is_configured:

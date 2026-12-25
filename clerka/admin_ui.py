@@ -261,6 +261,7 @@ ADMIN_HTML = """<!DOCTYPE html>
             <td>${fmt(s.total_sales_naira)}<div class="muted">Bashi: ${fmt(s.open_bashi_naira)}</div></td>
             <td>
               <div class="actions">
+                <button class="sm" style="background:#3b82f6;color:#fff;" onclick="inviteShop('${esc(s.phone)}')">📩 Invite</button>
                 <button class="sm secondary" onclick="setPlan('${esc(s.phone)}','pilot','active')">Pilot</button>
                 <button class="sm secondary" onclick="setPlan('${esc(s.phone)}','starter','active')">Starter</button>
                 <button class="sm" onclick="setPlan('${esc(s.phone)}','pro','active')">Pro</button>
@@ -297,6 +298,26 @@ ADMIN_HTML = """<!DOCTYPE html>
         body: JSON.stringify({ phone, plan, status }),
       });
       await loadStats();
+    }
+
+    async function inviteShop(phone) {
+      const msgEl = document.getElementById("addMsg");
+      msgEl.textContent = "⏳ Sending WhatsApp starter invite to " + phone + "...";
+      try {
+        const res = await fetch("/admin/shops/invite", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Key": getKey() },
+          body: JSON.stringify({ phone }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          msgEl.textContent = "✅ Starter WhatsApp invite sent to " + phone + "! Tell them to reply Sannu or Hi.";
+        } else {
+          msgEl.textContent = "⚠️ Invite failed: " + (data.detail || "Check that the number is verified in Meta and token is valid.");
+        }
+      } catch (e) {
+        msgEl.textContent = "⚠️ Network error sending invite.";
+      }
     }
 
     async function addShop() {

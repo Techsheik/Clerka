@@ -87,6 +87,7 @@ def run_tests() -> None:
         mock_wa.mark_as_read = AsyncMock(return_value=None)
         mock_wa.send_text_message = AsyncMock(return_value={"messages": [{"id": "wamid.out"}]})
         mock_wa.send_cta_url_message = AsyncMock(return_value={"messages": [{"id": "wamid.cta"}]})
+        mock_wa.send_template_message = AsyncMock(return_value={"messages": [{"id": "wamid.tpl"}]})
         clerka_app._wa_client = mock_wa
 
         client = TestClient(clerka_app.app)
@@ -167,6 +168,18 @@ def run_tests() -> None:
         stats = client.get("/admin/stats", headers={"X-Admin-Key": "test_admin_secret"}).json()
         assert stats["total_shops"] == 1 and stats["shops"][0]["shop_name"] == "Bello Fabrics"
         print("[PASS] 7. Admin Panel upgraded shop to Pro (500 logs) & stats show shop + owner")
+
+        # 7b. 1-Click Admin WhatsApp Invite button (POST /admin/shops/invite)
+        r_inv = client.post(
+            "/admin/shops/invite",
+            headers={"X-Admin-Key": "test_admin_secret"},
+            json={"phone": phone},
+        )
+        assert r_inv.status_code == 200 and r_inv.json()["status"] == "sent"
+        mock_wa.send_template_message.assert_awaited_once_with(
+            to=phone, template_name="hello_world", language_code="en_US"
+        )
+        print("[PASS] 7b. Admin 1-click Invite sends hello_world template cleanly")
 
         # 8. Monthly quota gating check
         ledger.admin_upsert_shop(phone, plan="starter", status="active", monthly_limit=1)
