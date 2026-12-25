@@ -11,6 +11,8 @@ IntentType = Literal[
     "query_summary",
     "query_debtors",
     "undo",
+    "greeting",
+    "pos_unsupported",
     "unknown",
 ]
 
@@ -35,12 +37,14 @@ class LedgerEntry(BaseModel):
     intent: IntentType = Field(
         description=(
             "The trader's intent: "
-            "'sale' (sold goods/services, whether cash, transfer, POS, or credit/bashi), "
+            "'sale' (sold goods/services, or cash collected/lent on credit/bashi), "
             "'expense' (bought stock, fuel, food, transport, shop cost), "
             "'debt_payment' (a customer paid back previous debt/bashi), "
             "'query_summary' (asking for sales/profit/summary for today, yesterday, this week, or this month), "
             "'query_debtors' (asking who owes money/bashi or checking a specific customer's debt), "
             "'undo' (cancelling/deleting the last entry), "
+            "'greeting' (saying hello, hi, sannu, assalamu alaikum, or asking how Clerka works), "
+            "'pos_unsupported' (reporting POS agent opening float across cash/OPay/Moniepoint wallets or customer cash given to deposit — NOT a buy-and-sell sale/expense), "
             "'unknown' (not a bookkeeping message or unintelligible)."
         )
     )
@@ -153,5 +157,13 @@ class LedgerBatch(BaseModel):
             "List of 1 or more structured bookkeeping entries extracted from the trader's message. "
             "If the trader mentions multiple separate transactions in one voice note (e.g., a sale AND an expense, "
             "or two sales to different customers), return EACH as its own item in this list."
+        ),
+    )
+    incomplete_note: Optional[str] = Field(
+        default=None,
+        description=(
+            "If part of the trader's message was cut off or missing an amount (e.g., '...and my dad collected' with no number), "
+            "still extract all complete entries above and put a short polite question here in the trader's language "
+            "(e.g., 'How much did your dad collect?'). Otherwise null."
         ),
     )

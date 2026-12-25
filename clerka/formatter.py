@@ -295,6 +295,31 @@ def _channel_badge(entry: LedgerEntry) -> str:
     return ""
 
 
+def format_pos_unsupported(language: str = "ha") -> str:
+    """Honest, helpful reply when a POS agent sends opening float or customer deposit details."""
+    mode = _lang_mode(language)
+    if mode == "en":
+        return (
+            "ℹ️ *POS Float Tracking Coming Soon*\n\n"
+            "Clerka is currently built for buy-and-sell shops (sales, expenses & customer credit) — "
+            "POS wallet float & deposit accounting isn't supported yet.\n\n"
+            "For now, you can still use me to track your *shop expenses* and *who owes you money*!"
+        )
+    if mode == "mixed":
+        return (
+            "ℹ️ *POS Float Tracking Coming Soon*\n\n"
+            "Clerka is currently built for buy-and-sell shops (ciniki, expenses & bashi) — "
+            "POS wallet float & deposit accounting is coming soon.\n\n"
+            "For now, you can still use me don rubuta *expenses* da *masu bashi*!"
+        )
+    return (
+        "ℹ️ *Lissafin POS Yana Nan Tafe*\n\n"
+        "A yanzu Clerka tana aiki ne da shagunan saye da sayarwa (ciniki, kashe kudi, da bashi) — "
+        "lissafin jari da ajiyar POS bai fara aiki ba tukuna.\n\n"
+        "Amma za ka iya amfani da ni don rubuta *kashe kudi* da *masu bashi*!"
+    )
+
+
 def format_whatsapp_reply(
     entry: LedgerEntry,
     record_result: Optional[RecordResult] = None,
@@ -524,6 +549,7 @@ def format_whatsapp_reply(
 def format_multi_entry_reply(
     items: list[tuple[LedgerEntry, RecordResult]],
     language: str = "ha",
+    incomplete_note: Optional[str] = None,
 ) -> str:
     """Format 2+ transactions captured from a single voice note into 1 crisp receipt card."""
     mode = _lang_mode(language)
@@ -565,6 +591,10 @@ def format_multi_entry_reply(
             lines.append(f"{idx}. 💰 *{pay_lbl}:* {who or 'Customer'} — {_naira(entry.amount_paid)}{rem}")
 
     lines.append("")
+    if incomplete_note:
+        lines.append(f"💬 _{incomplete_note}_")
+        lines.append("")
+
     if mode == "en":
         lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
         if any_low:

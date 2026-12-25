@@ -241,9 +241,39 @@ def run_v06_tests() -> None:
         assert not ledger.is_message_processed("m_amb_pay")  # Neither debtor's balance was touched!
         print("[PASS] 6. Ambiguous debtor guardrail asked which Bala paid without touching balances")
 
-        print("\n--- SAMPLE AMBIGUOUS DEBTOR CLARIFICATION ---")
-        print(amb_reply["body"])
-        print("\nALL 6 V0.6.0 UPGRADE TESTS PASSED!")
+        # 7. Stretched greetings ('Hiii!', 'Sannuuu') + voice greeting intent + POS unsupported guardrail
+        assert clerka_app._detect_greeting_language("Hiii!!!") == "en"
+        assert clerka_app._detect_greeting_language("Helloooo") == "en"
+        assert clerka_app._detect_greeting_language("Sannuuu") == "ha"
+
+        pos_entry = LedgerEntry(
+            intent="pos_unsupported",
+            transcript="POS float 98000 cash 123600 opay",
+            language="en",
+            confidence="high",
+        )
+        pos_reply = clerka_app._execute_ledger_action(ledger, phone, pos_entry, "m_pos1")
+        assert pos_reply is not None and "POS Float Tracking Coming Soon" in pos_reply["body"]
+        assert not ledger.is_message_processed("m_pos1")
+
+        greet_entry = LedgerEntry(
+            intent="greeting", transcript="Hello how does this work", language="en", confidence="high"
+        )
+        greet_reply = clerka_app._execute_ledger_action(ledger, phone, greet_entry, "m_grt1")
+        assert greet_reply is not None and "Tekshek Provision shop" in greet_reply["body"]
+
+        # 8. Multi-entry with cut-off incomplete_note
+        cut_reply = clerka_app._execute_ledger_batch(
+            ledger,
+            phone,
+            batch[:2],
+            "m_cut1",
+            incomplete_note="How much did your dad collect?",
+        )
+        assert cut_reply is not None and "How much did your dad collect?" in cut_reply["body"]
+        print("[PASS] 7. Stretched greetings, voice greeting, POS guardrail & cut-off note verified")
+
+        print("\nALL 7 V0.6.1 UPGRADE TESTS PASSED!")
         ledger.engine.dispose()
 
 

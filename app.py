@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from collections import deque
 from typing import Any, Optional
 
@@ -23,6 +24,7 @@ from clerka.formatter import (
     format_debtor_list,
     format_multi_entry_reply,
     format_onboarding_completed,
+    format_pos_unsupported,
     format_single_debtor_status,
     format_undo_reply,
     format_welcome_message,
@@ -42,7 +44,7 @@ logger = logging.getLogger("clerka.app")
 
 app = FastAPI(
     title="Clerka WhatsApp Bookkeeping API",
-    version="0.6.0",
+    version="0.6.1",
     description="Voice-first Hausa/English bookkeeping assistant for Nigerian market traders.",
 )
 
@@ -54,8 +56,24 @@ _SEEN_IDS_SET: set[str] = set()
 _UNDO_WORDS = {"soke", "goge", "undo", "cancel"}
 _SUMMARY_WORDS = {"summary", "lissafi", "lissafin yau", "report"}
 _DEBTOR_WORDS = {"debtors", "bashi", "masu bashi", "debtor"}
-_EN_GREETINGS = {"hi", "hello", "hey", "help", "start", "good morning", "good afternoon", "good evening"}
-_HA_GREETINGS = {"salamu alaikum", "assalamu alaikum", "sannu", "taimako", "barka da zuwa", "ina kwana", "ina wuni"}
+_EN_GREETINGS = {"hi", "hello", "helo", "hey", "yo", "help", "start", "good morning", "good afternoon", "good evening", "morning", "evening"}
+_HA_GREETINGS = {"salam", "salamu alaikum", "assalamu alaikum", "asalamu alaikum", "sannu", "sanu", "taimako", "barka da zuwa", "ina kwana", "ina wuni", "barka da safiya", "barka da yamma"}
+
+
+def _detect_greeting_language(text_body: str) -> Optional[str]:
+    """Match greetings even with stretched letters or punctuation (e.g. 'Hiii!', 'Hellooo', 'Sannuuu')."""
+    if not text_body:
+        return None
+    stripped = re.sub(r"[^a-zA-Z\s]", "", text_body).strip().lower()
+    normalized = " ".join(stripped.split())
+    if not normalized:
+        return None
+    collapsed = re.sub(r"(.)\1+", r"\1", normalized)
+    if normalized in _EN_GREETINGS or collapsed in _EN_GREETINGS:
+        return "en"
+    if normalized in _HA_GREETINGS or collapsed in _HA_GREETINGS:
+        return "ha"
+    return None
 
 # Lazy singletons (also easy to override in tests).
 _brain: Optional[ClerkaBrain] = None
@@ -75,7 +93,7 @@ class AdminShopUpdate(BaseModel):
 
 class AdminInviteRequest(BaseModel):
     phone: str
-    template_name: str = "hello_world"
+    template_name: Optional[str] = None
     language_code: str = "en_US"
 
 
@@ -219,6 +237,21 @@ def _execute_ledger_action(
     ):
         entry = entry.model_copy(update={"intent": "unknown"})
 
+    if entry.intent == "pos_unsupported":
+        return {"kind": "text", "body": format_pos_unsupported(language=entry.language)}
+
+    if entry.intent == "greeting":
+        user = ledger.get_user(sender)
+        saved_shop = user.shop_name if user else None
+        needs_shop = not bool(saved_shop)
+        ledger.touch_user_onboarding(sender, owner_name, entry.language, needs_shop)
+        return {
+            "kind": "text",
+            "body": format_welcome_message(
+                language=entry.language, ask_shop_name=needs_shop, shop_name=saved_shop
+            ),
+        }
+
     if entry.intent in ("sale", "expense", "debt_payment"):
         # Safety guardrail: if a debt repayment matches 2+ active debtors (e.g. 'Malam Bala' & 'Bala Mai Shayi'), ask!
         if entry.intent == "debt_payment" and entry.customer_name and entry.amount_paid > 0:
@@ -308,14 +341,18 @@ def _execute_ledger_batch(
     message_id: str,
     public_base_url: Optional[str] = None,
     owner_name: Optional[str] = None,
+    incomplete_note: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Handle either 1 entry (normal path) or 2+ financial entries from a single voice note."""
     if not entries:
         return None
     if len(entries) == 1:
-        return _execute_ledger_action(
+        res = _execute_ledger_action(
             ledger, sender, entries[0], message_id, public_base_url, owner_name
         )
+        if res and res["kind"] == "text" and incomplete_note:
+            res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
+        return res
 
     # Filter out accidental ₦0 entries inside a multi-entry batch
     loggable = [
@@ -326,9 +363,12 @@ def _execute_ledger_batch(
     ]
     if len(loggable) <= 1:
         target = loggable[0] if loggable else entries[0]
-        return _execute_ledger_action(
+        res = _execute_ledger_action(
             ledger, sender, target, message_id, public_base_url, owner_name
         )
+        if res and res["kind"] == "text" and incomplete_note:
+            res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
+        return res
 
     quota_check = ledger.check_user_access(
         sender, owner_name=owner_name, check_monthly_limit=True
@@ -352,7 +392,9 @@ def _execute_ledger_batch(
         return None
     return {
         "kind": "text",
-        "body": format_multi_entry_reply(recorded, language=loggable[0].language),
+        "body": format_multi_entry_reply(
+            recorded, language=loggable[0].language, incomplete_note=incomplete_note
+        ),
     }
 
 
@@ -374,14 +416,9 @@ async def process_incoming_message(
     asyncio.create_task(wa.mark_as_read(message_id))
 
     try:
-        # 1. Handle greetings cleanly before access check so language is detected accurately
+        # 1. Handle greetings cleanly before access check (supports 'Hiii', 'Hellooo', 'Sannuuu'!)
         text_body = (msg.get("text", {}).get("body") or "").strip() if msg_type == "text" else ""
-        lowered_text = " ".join(text_body.lower().split()) if text_body else ""
-        greeting_lang: Optional[str] = None
-        if lowered_text in _EN_GREETINGS:
-            greeting_lang = "en"
-        elif lowered_text in _HA_GREETINGS:
-            greeting_lang = "ha"
+        greeting_lang = _detect_greeting_language(text_body) if text_body else None
 
         # 2. Check authorization (new users automatically get 14-day free trial unless invite-only)
         access = await asyncio.to_thread(
@@ -440,6 +477,7 @@ async def process_incoming_message(
 
         # 5. Parse voice note or text message (supports 1 or multiple transactions in one breath!)
         entries: list[LedgerEntry] = []
+        incomplete_note: Optional[str] = None
         if msg_type == "audio":
             audio_meta = msg.get("audio", {})
             media_id = audio_meta.get("id")
@@ -448,20 +486,12 @@ async def process_incoming_message(
                 return
             audio_bytes, mime_type = await wa.download_media(media_id)
             brain = get_brain()
-            if hasattr(brain, "parse_audio_batch") and not isinstance(
-                getattr(brain, "parse_audio_bytes", None), type(None)
-            ):
-                # Support both real ClerkaBrain (parse_audio_batch) and legacy test mocks (parse_audio_bytes)
-                if type(brain).__name__ == "ClerkaBrain":
-                    entries = await asyncio.to_thread(
-                        brain.parse_audio_batch, audio_bytes, mime_type
-                    )
-                else:
-                    entries = [
-                        await asyncio.to_thread(
-                            brain.parse_audio_bytes, audio_bytes, mime_type
-                        )
-                    ]
+            if type(brain).__name__ == "ClerkaBrain":
+                batch = await asyncio.to_thread(
+                    brain.parse_audio_batch_result, audio_bytes, mime_type
+                )
+                entries = batch.entries
+                incomplete_note = batch.incomplete_note
             else:
                 entries = [
                     await asyncio.to_thread(brain.parse_audio_bytes, audio_bytes, mime_type)
@@ -476,7 +506,9 @@ async def process_incoming_message(
             else:
                 brain = get_brain()
                 if type(brain).__name__ == "ClerkaBrain":
-                    entries = await asyncio.to_thread(brain.parse_text_batch, text_body)
+                    batch = await asyncio.to_thread(brain.parse_text_batch_result, text_body)
+                    entries = batch.entries
+                    incomplete_note = batch.incomplete_note
                 else:
                     entries = [await asyncio.to_thread(brain.parse_text, text_body)]
 
@@ -512,6 +544,7 @@ async def process_incoming_message(
                 message_id,
                 public_base_url,
                 owner_name,
+                incomplete_note,
             )
             if reply:
                 if reply["kind"] == "cta":
@@ -557,7 +590,7 @@ def _detect_public_base_url(request: Request) -> Optional[str]:
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {"service": "Clerka", "status": "ok", "version": "0.6.0"}
+    return {"service": "Clerka", "status": "ok", "version": "0.6.1"}
 
 
 @app.get("/r/{debt_id}")
@@ -625,10 +658,15 @@ async def admin_invite_shop(
         raise HTTPException(status_code=400, detail="Valid phone number is required")
 
     wa = get_whatsapp_client()
+    template_name = (
+        body.template_name
+        or os.getenv("WHATSAPP_INVITE_TEMPLATE", "hello_world").strip()
+        or "hello_world"
+    )
     try:
         res = await wa.send_template_message(
             to=clean_phone,
-            template_name=body.template_name,
+            template_name=template_name,
             language_code=body.language_code,
         )
         return {"status": "sent", "phone": clean_phone, "meta_response": res}
@@ -646,7 +684,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "clerka",
-        "version": "0.6.0",
+        "version": "0.6.1",
         "whatsapp_configured": wa.is_configured,
         "database_backend": ledger.engine.dialect.name,
     }

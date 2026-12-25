@@ -75,7 +75,7 @@ class ClerkaBrain:
         else:
             self.fallback_model = FALLBACK_MODEL if self.model != FALLBACK_MODEL else None
 
-    def _run_batch_interaction(self, input_payload: str | list[dict]) -> list[LedgerEntry]:
+    def _run_batch_interaction(self, input_payload: str | list[dict]) -> LedgerBatch:
         models_to_try = [self.model]
         if self.fallback_model and self.fallback_model not in models_to_try:
             models_to_try.append(self.fallback_model)
@@ -96,8 +96,7 @@ class ClerkaBrain:
                 )
                 if not interaction.output_text:
                     raise RuntimeError(f"Model '{model_name}' returned an empty response.")
-                batch = LedgerBatch.model_validate_json(interaction.output_text)
-                return batch.entries
+                return LedgerBatch.model_validate_json(interaction.output_text)
             except Exception as exc:
                 last_error = exc
                 err_str = f"{type(exc).__name__}: {exc}"
@@ -111,8 +110,8 @@ class ClerkaBrain:
 
         raise RuntimeError(f"All models failed: {last_error}")
 
-    def parse_audio_batch(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> list[LedgerEntry]:
-        """Transcribe and extract 1+ structured LedgerEntry items from raw audio bytes."""
+    def parse_audio_batch_result(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> LedgerBatch:
+        """Transcribe and extract a LedgerBatch (entries + optional incomplete_note) from audio."""
         clean_mime = mime_type.split(";")[0].strip().lower() or "audio/ogg"
         if clean_mime == "audio/opus":
             clean_mime = "audio/ogg"
@@ -132,9 +131,15 @@ class ClerkaBrain:
             ]
         )
 
-    def parse_text_batch(self, message: str) -> list[LedgerEntry]:
-        """Extract 1+ structured LedgerEntry items from a plain text WhatsApp message."""
+    def parse_text_batch_result(self, message: str) -> LedgerBatch:
+        """Extract a LedgerBatch (entries + optional incomplete_note) from plain text."""
         return self._run_batch_interaction(f"Trader message: {message}")
+
+    def parse_audio_batch(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> list[LedgerEntry]:
+        return self.parse_audio_batch_result(audio_bytes, mime_type=mime_type).entries
+
+    def parse_text_batch(self, message: str) -> list[LedgerEntry]:
+        return self.parse_text_batch_result(message).entries
 
     # Backwards-compatible single-entry helpers
     def parse_audio_bytes(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> LedgerEntry:
