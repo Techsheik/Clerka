@@ -734,6 +734,51 @@ def format_debtor_list(
     return "\n".join(lines)
 
 
+def format_ambiguous_debtor_prompt(
+    queried_name: str,
+    amount_paid: int,
+    matches: list[DebtorItem],
+    language: str = "ha",
+) -> str:
+    """Ask the trader to clarify which debtor paid when 2+ active debtors match a partial name."""
+    mode = _lang_mode(language)
+    example_name = matches[0].customer_name
+    if mode == "en":
+        lines = [f"❓ *Which {queried_name} paid {_naira(amount_paid)}?*", ""]
+        for idx, d in enumerate(matches[:5], start=1):
+            lines.append(f"{idx}. *{d.customer_name}* — owes {_naira(d.balance)}")
+        lines.extend(
+            [
+                "",
+                f'_Nothing logged yet. Please repeat with full name (e.g., "{example_name} paid {amount_paid:,}")._',
+            ]
+        )
+        return "\n".join(lines)
+
+    if mode == "mixed":
+        lines = [f"❓ *Which {queried_name} paid {_naira(amount_paid)}?*", ""]
+        for idx, d in enumerate(matches[:5], start=1):
+            lines.append(f"{idx}. *{d.customer_name}* — bashi {_naira(d.balance)}")
+        lines.extend(
+            [
+                "",
+                f'_Not logged yet. Please repeat with full name (e.g., "{example_name} ya biya {amount_paid:,}")._',
+            ]
+        )
+        return "\n".join(lines)
+
+    lines = [f"❓ *Wane {queried_name} ne ya biya {_naira(amount_paid)}?*", ""]
+    for idx, d in enumerate(matches[:5], start=1):
+        lines.append(f"{idx}. *{d.customer_name}* — bashi {_naira(d.balance)}")
+    lines.extend(
+        [
+            "",
+            f'_Ba a rubuta ba tukuna. Don Allah sake fada da cikakken sunan sa (misali: "{example_name} ya biya {amount_paid:,}")._',
+        ]
+    )
+    return "\n".join(lines)
+
+
 def format_single_debtor_status(
     queried_name: str,
     debtor: Optional[DebtorItem],

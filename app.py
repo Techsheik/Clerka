@@ -18,6 +18,7 @@ from clerka.brain import ClerkaBrain
 from clerka.formatter import (
     build_debt_reminder_link,
     format_access_denied,
+    format_ambiguous_debtor_prompt,
     format_daily_summary,
     format_debtor_list,
     format_multi_entry_reply,
@@ -219,6 +220,19 @@ def _execute_ledger_action(
         entry = entry.model_copy(update={"intent": "unknown"})
 
     if entry.intent in ("sale", "expense", "debt_payment"):
+        # Safety guardrail: if a debt repayment matches 2+ active debtors (e.g. 'Malam Bala' & 'Bala Mai Shayi'), ask!
+        if entry.intent == "debt_payment" and entry.customer_name and entry.amount_paid > 0:
+            ambiguous = ledger.find_ambiguous_debtors(sender, entry.customer_name)
+            if ambiguous:
+                return {
+                    "kind": "text",
+                    "body": format_ambiguous_debtor_prompt(
+                        entry.customer_name,
+                        entry.amount_paid,
+                        ambiguous,
+                        language=entry.language,
+                    ),
+                }
         quota_check = ledger.check_user_access(
             sender, owner_name=owner_name, check_monthly_limit=True
         )

@@ -561,6 +561,36 @@ class ClerkaLedger:
                 lang,
             )
 
+    def find_ambiguous_debtors(self, user_phone: str, customer_name: str) -> list[DebtorItem]:
+        """Return 2+ active debtors if customer_name is ambiguous (no exact match, multiple fuzzy matches)."""
+        key = normalize_customer_key(customer_name)
+        with self.session_factory() as session:
+            exact = session.execute(
+                select(Debt).where(Debt.user_phone == user_phone, Debt.customer_key == key)
+            ).scalar_one_or_none()
+            if exact is not None:
+                return []
+            candidates = (
+                session.execute(
+                    select(Debt)
+                    .where(Debt.user_phone == user_phone, Debt.balance > 0)
+                    .order_by(desc(Debt.balance))
+                )
+                .scalars()
+                .all()
+            )
+            matches = [
+                DebtorItem(
+                    id=c.id,
+                    customer_name=c.customer_name,
+                    balance=c.balance,
+                    customer_phone=c.customer_phone,
+                )
+                for c in candidates
+                if key in c.customer_key or c.customer_key in key
+            ]
+            return matches if len(matches) >= 2 else []
+
     def get_customer_debt(
         self, user_phone: str, customer_name: str
     ) -> tuple[Optional[DebtorItem], bool]:

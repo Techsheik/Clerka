@@ -192,11 +192,58 @@ def run_v06_tests() -> None:
         assert "noisy" in noisy_reply.lower() and "⚠️" in noisy_reply
         print("[PASS] 5. Time-of-day greetings & low-confidence audio warnings verified")
 
-        print("\n--- SAMPLE V0.6.0 SUMMARY CARD ---")
-        print(sum_card)
-        print("\n--- SAMPLE V0.6.0 MULTI-ENTRY RECEIPT ---")
-        print(batch_reply["body"])
-        print("\nALL 5 V0.6.0 UPGRADE TESTS PASSED!")
+        # 6. Ambiguous debtor guardrail ('Bala' matches BOTH 'Malam Bala' and 'Bala Mai Shayi' -> asks instead of guessing!)
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                transcript="Malam Bala 60k credit",
+                item="Rice",
+                total_amount=60000,
+                amount_paid=0,
+                balance_owed=60000,
+                customer_name="Malam Bala",
+                payment_method="credit",
+                language="ha",
+                confidence="high",
+            ),
+            "m_amb1",
+        )
+        ledger.record_entry(
+            phone,
+            LedgerEntry(
+                intent="sale",
+                transcript="Bala Mai Shayi 25k credit",
+                item="Sugar",
+                total_amount=25000,
+                amount_paid=0,
+                balance_owed=25000,
+                customer_name="Bala Mai Shayi",
+                payment_method="credit",
+                language="ha",
+                confidence="high",
+            ),
+            "m_amb2",
+        )
+        amb_pay = LedgerEntry(
+            intent="debt_payment",
+            transcript="Bala ya biya 20k",
+            total_amount=20000,
+            amount_paid=20000,
+            customer_name="Bala",
+            payment_method="cash",
+            language="ha",
+            confidence="high",
+        )
+        amb_reply = clerka_app._execute_ledger_action(ledger, phone, amb_pay, "m_amb_pay")
+        assert amb_reply is not None and "Wane Bala" in amb_reply["body"]
+        assert "Malam Bala" in amb_reply["body"] and "Bala Mai Shayi" in amb_reply["body"]
+        assert not ledger.is_message_processed("m_amb_pay")  # Neither debtor's balance was touched!
+        print("[PASS] 6. Ambiguous debtor guardrail asked which Bala paid without touching balances")
+
+        print("\n--- SAMPLE AMBIGUOUS DEBTOR CLARIFICATION ---")
+        print(amb_reply["body"])
+        print("\nALL 6 V0.6.0 UPGRADE TESTS PASSED!")
         ledger.engine.dispose()
 
 
