@@ -1,4 +1,4 @@
-"""Clerka AI Brain — turns Hausa/English voice notes and text into structured LedgerEntry JSON."""
+"""Clerka AI Brain — turns Hausa/English voice notes and text into 1+ structured LedgerEntry objects."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from google import genai
 
 from clerka.prompts import SYSTEM_INSTRUCTION
-from clerka.schema import LedgerEntry
+from clerka.schema import LedgerBatch, LedgerEntry
 
 load_dotenv()
 
@@ -75,7 +75,7 @@ class ClerkaBrain:
         else:
             self.fallback_model = FALLBACK_MODEL if self.model != FALLBACK_MODEL else None
 
-    def _run_interaction(self, input_payload: str | list[dict]) -> LedgerEntry:
+    def _run_batch_interaction(self, input_payload: str | list[dict]) -> list[LedgerEntry]:
         models_to_try = [self.model]
         if self.fallback_model and self.fallback_model not in models_to_try:
             models_to_try.append(self.fallback_model)
@@ -90,13 +90,14 @@ class ClerkaBrain:
                     response_format={
                         "type": "text",
                         "mime_type": "application/json",
-                        "schema": LedgerEntry.model_json_schema(),
+                        "schema": LedgerBatch.model_json_schema(),
                     },
                     store=False,
                 )
                 if not interaction.output_text:
                     raise RuntimeError(f"Model '{model_name}' returned an empty response.")
-                return LedgerEntry.model_validate_json(interaction.output_text)
+                batch = LedgerBatch.model_validate_json(interaction.output_text)
+                return batch.entries
             except Exception as exc:
                 last_error = exc
                 err_str = f"{type(exc).__name__}: {exc}"
@@ -110,19 +111,18 @@ class ClerkaBrain:
 
         raise RuntimeError(f"All models failed: {last_error}")
 
-    def parse_audio_bytes(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> LedgerEntry:
-        """Transcribe and extract a structured LedgerEntry directly from raw audio bytes."""
-        # Meta WhatsApp sends MIME types like 'audio/ogg; codecs=opus' — strip codec params.
+    def parse_audio_batch(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> list[LedgerEntry]:
+        """Transcribe and extract 1+ structured LedgerEntry items from raw audio bytes."""
         clean_mime = mime_type.split(";")[0].strip().lower() or "audio/ogg"
         if clean_mime == "audio/opus":
             clean_mime = "audio/ogg"
         audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
-        return self._run_interaction(
+        return self._run_batch_interaction(
             [
                 {
                     "type": "text",
-                    "text": "Listen to this trader's voice note and extract the structured bookkeeping JSON.",
+                    "text": "Listen to this trader's voice note and extract all distinct bookkeeping entries in JSON.",
                 },
                 {
                     "type": "audio",
@@ -132,15 +132,20 @@ class ClerkaBrain:
             ]
         )
 
+    def parse_text_batch(self, message: str) -> list[LedgerEntry]:
+        """Extract 1+ structured LedgerEntry items from a plain text WhatsApp message."""
+        return self._run_batch_interaction(f"Trader message: {message}")
+
+    # Backwards-compatible single-entry helpers
+    def parse_audio_bytes(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> LedgerEntry:
+        return self.parse_audio_batch(audio_bytes, mime_type=mime_type)[0]
+
     def parse_audio(self, audio_path: str | Path) -> LedgerEntry:
-        """Transcribe and extract a structured LedgerEntry directly from an audio file."""
         path = Path(audio_path)
         if not path.exists():
             raise FileNotFoundError(f"Audio file not found: {path}")
-
         mime_type = detect_audio_mime_type(path)
         return self.parse_audio_bytes(path.read_bytes(), mime_type=mime_type)
 
     def parse_text(self, message: str) -> LedgerEntry:
-        """Extract a structured LedgerEntry from a plain text WhatsApp message."""
-        return self._run_interaction(f"Trader message: {message}")
+        return self.parse_text_batch(message)[0]

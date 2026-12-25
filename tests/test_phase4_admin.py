@@ -134,8 +134,10 @@ def run_tests() -> None:
         )
         assert r.status_code == 200
         body2 = mock_wa.send_text_message.await_args.kwargs["body"]
-        assert "Welcome back, Bello Fabrics!" in body2
-        print("[PASS] 5b. Returning shop gets personalized 'Welcome back, Bello Fabrics!' greeting")
+        assert "Bello Fabrics!" in body2 and any(
+            g in body2 for g in ("Good morning", "Good afternoon", "Good evening")
+        )
+        print("[PASS] 5b. Returning shop gets personalized time-of-day greeting with shop name")
 
         # 6. Admin Panel HTML & Admin APIs (block -> rejected -> activate pro -> allowed)
         r_ui = client.get("/admin")

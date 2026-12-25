@@ -56,6 +56,7 @@ class RecordResult:
     today_sales_total: int = 0
     today_expenses_total: int = 0
     customer_remaining_debt: Optional[int] = None
+    matched_customer_name: Optional[str] = None
     already_processed: bool = False
 
 
@@ -75,6 +76,10 @@ class DailySummary:
     debt_collected: int
     expenses_count: int
     total_expenses: int
+    cash_collected: int = 0
+    transfer_pos_collected: int = 0
+    timeframe: str = "today"
+    shop_name: Optional[str] = None
 
     @property
     def net_cash_in_hand(self) -> int:
@@ -269,11 +274,32 @@ class ClerkaLedger:
         user_phone: str,
         customer_name: str,
         delta: int,
-    ) -> int:
-        """Add (positive delta) or subtract (negative delta) from a customer's running bashi."""
+    ) -> tuple[int, str]:
+        """Add or subtract from a customer's running bashi with smart fuzzy matching on repayments."""
         key = normalize_customer_key(customer_name)
         stmt = select(Debt).where(Debt.user_phone == user_phone, Debt.customer_key == key)
         debt = session.execute(stmt).scalar_one_or_none()
+
+        # Fuzzy match existing debtor when unambiguous (e.g., 'Bala' -> 'Malam Bala')
+        if debt is None:
+            candidates = (
+                session.execute(select(Debt).where(Debt.user_phone == user_phone))
+                .scalars()
+                .all()
+            )
+            active_matches = [
+                c
+                for c in candidates
+                if c.balance > 0 and (key in c.customer_key or c.customer_key in key)
+            ]
+            if len(active_matches) == 1:
+                debt = active_matches[0]
+            elif delta < 0:
+                any_matches = [
+                    c for c in candidates if key in c.customer_key or c.customer_key in key
+                ]
+                if len(any_matches) == 1:
+                    debt = any_matches[0]
 
         if debt is None:
             new_balance = max(0, delta)
@@ -286,24 +312,46 @@ class ClerkaLedger:
             )
             session.add(debt)
             session.flush()
-            return debt.balance
+            return debt.balance, debt.customer_name
 
         debt.balance = max(0, debt.balance + delta)
         debt.updated_at = datetime.now(timezone.utc)
         session.flush()
-        return debt.balance
+        return debt.balance, debt.customer_name
+
+    def _period_utc_window(
+        self, timeframe: str = "today", now_wat: Optional[datetime] = None
+    ) -> tuple[datetime, datetime, str]:
+        current = now_wat or datetime.now(WAT)
+        today_start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        if timeframe == "yesterday":
+            start_wat = today_start - timedelta(days=1)
+            end_wat = today_start
+            label = start_wat.strftime("%d %b %Y")
+        elif timeframe == "this_week":
+            start_wat = today_start - timedelta(days=today_start.weekday())
+            end_wat = start_wat + timedelta(days=7)
+            end_inclusive = end_wat - timedelta(days=1)
+            label = f"{start_wat.strftime('%d %b')} – {end_inclusive.strftime('%d %b %Y')}"
+        elif timeframe == "this_month":
+            start_wat = today_start.replace(day=1)
+            if start_wat.month == 12:
+                end_wat = start_wat.replace(year=start_wat.year + 1, month=1)
+            else:
+                end_wat = start_wat.replace(month=start_wat.month + 1)
+            label = start_wat.strftime("%B %Y")
+        else:
+            start_wat = today_start
+            end_wat = today_start + timedelta(days=1)
+            label = start_wat.strftime("%d %b %Y")
+
+        return start_wat.astimezone(timezone.utc), end_wat.astimezone(timezone.utc), label
 
     def _today_utc_window(
         self, now_wat: Optional[datetime] = None
     ) -> tuple[datetime, datetime, str]:
-        current = now_wat or datetime.now(WAT)
-        start_wat = current.replace(hour=0, minute=0, second=0, microsecond=0)
-        end_wat = start_wat + timedelta(days=1)
-        return (
-            start_wat.astimezone(timezone.utc),
-            end_wat.astimezone(timezone.utc),
-            start_wat.strftime("%d %b %Y"),
-        )
+        return self._period_utc_window("today", now_wat=now_wat)
 
     def _compute_today_totals(self, session: Session, user_phone: str) -> tuple[int, int]:
         start_utc, end_utc, _ = self._today_utc_window()
@@ -359,7 +407,7 @@ class ClerkaLedger:
                 amount_paid=entry.amount_paid,
                 balance_owed=entry.balance_owed,
                 customer_name=entry.customer_name.strip() if entry.customer_name else None,
-                payment_method=entry.payment_method,
+                payment_method=entry.effective_payment_channel,
                 language=entry.language,
                 transcript=entry.transcript,
                 created_at=datetime.now(timezone.utc),
@@ -368,15 +416,18 @@ class ClerkaLedger:
             session.flush()
 
             remaining_debt: Optional[int] = None
+            matched_name: Optional[str] = tx.customer_name
             if entry.intent == "sale" and entry.balance_owed > 0:
                 debtor_name = entry.customer_name or "Unknown Customer"
-                remaining_debt = self._adjust_debt(
+                remaining_debt, matched_name = self._adjust_debt(
                     session, user_phone, debtor_name, +entry.balance_owed
                 )
+                tx.customer_name = matched_name
             elif entry.intent == "debt_payment" and entry.amount_paid > 0 and entry.customer_name:
-                remaining_debt = self._adjust_debt(
+                remaining_debt, matched_name = self._adjust_debt(
                     session, user_phone, entry.customer_name, -entry.amount_paid
                 )
+                tx.customer_name = matched_name
 
             sales_total, expenses_total = self._compute_today_totals(session, user_phone)
             session.commit()
@@ -386,6 +437,7 @@ class ClerkaLedger:
                 today_sales_total=sales_total,
                 today_expenses_total=expenses_total,
                 customer_remaining_debt=remaining_debt,
+                matched_customer_name=matched_name,
             )
 
     def undo_last(self, user_phone: str) -> UndoResult:
@@ -409,11 +461,11 @@ class ClerkaLedger:
 
             if tx.intent == "sale" and tx.balance_owed > 0:
                 debtor_name = tx.customer_name or "Unknown Customer"
-                remaining_debt = self._adjust_debt(
+                remaining_debt, _ = self._adjust_debt(
                     session, user_phone, debtor_name, -tx.balance_owed
                 )
             elif tx.intent == "debt_payment" and tx.amount_paid > 0 and tx.customer_name:
-                remaining_debt = self._adjust_debt(
+                remaining_debt, _ = self._adjust_debt(
                     session, user_phone, tx.customer_name, +tx.amount_paid
                 )
 
@@ -421,11 +473,18 @@ class ClerkaLedger:
             return UndoResult(cancelled=tx, customer_remaining_debt=remaining_debt)
 
     def get_daily_summary(
-        self, user_phone: str, now_wat: Optional[datetime] = None
+        self,
+        user_phone: str,
+        now_wat: Optional[datetime] = None,
+        timeframe: str = "today",
     ) -> DailySummary:
-        """Aggregate today's (WAT UTC+1) sales, expenses, cash collected, and new bashi."""
+        """Aggregate sales, expenses, cash vs transfer/POS, and new bashi for a WAT timeframe."""
         with self.session_factory() as session:
-            start_utc, end_utc, date_label = self._today_utc_window(now_wat)
+            user = session.get(User, user_phone)
+            shop_name = user.shop_name if user else None
+            start_utc, end_utc, date_label = self._period_utc_window(
+                timeframe=timeframe, now_wat=now_wat
+            )
             stmt = select(Transaction).where(
                 Transaction.user_phone == user_phone,
                 Transaction.is_cancelled == False,  # noqa: E712
@@ -438,6 +497,18 @@ class ClerkaLedger:
             expenses = [r for r in rows if r.intent == "expense"]
             repayments = [r for r in rows if r.intent == "debt_payment"]
 
+            inflows = sales + repayments
+            transfer_pos = sum(
+                r.amount_paid
+                for r in inflows
+                if r.payment_method in ("transfer", "pos")
+            )
+            cash_received = sum(
+                r.amount_paid
+                for r in inflows
+                if r.payment_method not in ("transfer", "pos")
+            )
+
             return DailySummary(
                 date_label=date_label,
                 sales_count=len(sales),
@@ -447,6 +518,10 @@ class ClerkaLedger:
                 debt_collected=sum(r.amount_paid for r in repayments),
                 expenses_count=len(expenses),
                 total_expenses=sum(r.total_amount for r in expenses),
+                cash_collected=cash_received,
+                transfer_pos_collected=transfer_pos,
+                timeframe=timeframe,
+                shop_name=shop_name,
             )
 
     def get_debtors(self, user_phone: str) -> list[DebtorItem]:

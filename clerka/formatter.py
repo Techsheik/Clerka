@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Optional
 from urllib.parse import quote
 
-from clerka.ledger import AccessDecision, DailySummary, DebtorItem, RecordResult, UndoResult
+from clerka.ledger import WAT, AccessDecision, DailySummary, DebtorItem, RecordResult, UndoResult
 from clerka.schema import LedgerEntry
 
 
@@ -21,6 +22,16 @@ def _lang_mode(language: str) -> str:
     if language == "mixed":
         return "mixed"
     return "ha"
+
+
+def _time_of_day_greeting(mode: str, now_wat: Optional[datetime] = None) -> str:
+    """Return natural WAT time-of-day greeting in pure English or Hausa."""
+    hour = (now_wat or datetime.now(WAT)).hour
+    if 5 <= hour < 12:
+        return "Good morning" if mode == "en" else "Ina kwana"
+    if 12 <= hour < 17:
+        return "Good afternoon" if mode == "en" else "Ina wuni"
+    return "Good evening" if mode == "en" else "Barka da yamma"
 
 
 def _format_item_fields(
@@ -45,6 +56,14 @@ def _format_item_fields(
             if qty_str not in label:
                 label = f"{label} ({qty_str}{unit_str})"
     return label
+
+
+def _low_confidence_warning(mode: str) -> str:
+    if mode == "en":
+        return "⚠️ _Audio was a bit noisy — please double-check the amount!_"
+    if mode == "mixed":
+        return "⚠️ _Audio was noisy — please double-check kudin!_"
+    return "⚠️ _Muryar ba ta fito sosai ba — don Allah tabbatar da kudin!_"
 
 
 def build_debt_reminder_link(debtor: DebtorItem, language: str = "ha") -> str:
@@ -86,16 +105,17 @@ def format_welcome_message(
     language: str = "ha",
     ask_shop_name: bool = False,
     shop_name: Optional[str] = None,
+    now_wat: Optional[datetime] = None,
 ) -> str:
-    """Language-matched welcome card (personalized 'Welcome back' for registered shops)."""
+    """Language-matched welcome card with WAT time-of-day greeting for returning shops."""
     mode = _lang_mode(language)
+    salute = _time_of_day_greeting(mode, now_wat=now_wat)
 
-    # Returning registered shop -> crisp personalized Welcome Back!
     if shop_name and not ask_shop_name:
         if mode == "en":
             return "\n".join(
                 [
-                    f"👋 *Welcome back, {shop_name}!*",
+                    f"👋 *{salute}, {shop_name}!*",
                     "",
                     "🎙️ Ready whenever you are — send a *voice note* or *text* to log sales, expenses, or debt payments.",
                     "",
@@ -105,7 +125,7 @@ def format_welcome_message(
         if mode == "mixed":
             return "\n".join(
                 [
-                    f"👋 *Barka da dawowa, {shop_name}!*",
+                    f"👋 *{salute}, {shop_name}!*",
                     "",
                     "🎙️ Ready whenever you are — send a *voice note* a Hausa ko English don rubuta ciniki ko expenses.",
                     "",
@@ -114,7 +134,7 @@ def format_welcome_message(
             )
         return "\n".join(
             [
-                f"👋 *Barka da dawowa, {shop_name}!*",
+                f"👋 *{salute}, {shop_name}!*",
                 "",
                 "🎙️ Aika *muryar magana (voice note)* ko *rubutu* don rubuta ciniki, kashe kudi, ko biyan bashi.",
                 "",
@@ -132,7 +152,7 @@ def format_welcome_message(
             '• _"Malam Bala paid 30,000 from his debt."_',
             "",
             "⚡ *Quick commands:*",
-            "• *SUMMARY* — Today's sales & profit summary",
+            "• *SUMMARY* — Today's sales & cash/transfer summary",
             "• *DEBTORS* — Who owes you + instant reminders",
             "• *UNDO* — Cancel your last entry",
         ]
@@ -243,7 +263,6 @@ def format_access_denied(decision: AccessDecision, language: str = "ha") -> str:
             ]
         )
 
-    # Expired trial/subscription
     if mode == "en":
         return "\n".join(
             [
@@ -265,6 +284,17 @@ def format_access_denied(decision: AccessDecision, language: str = "ha") -> str:
     )
 
 
+def _channel_badge(entry: LedgerEntry) -> str:
+    ch = entry.effective_payment_channel
+    if ch == "transfer":
+        return " (Transfer)"
+    if ch == "pos":
+        return " (POS)"
+    if ch == "cash":
+        return " (Cash)"
+    return ""
+
+
 def format_whatsapp_reply(
     entry: LedgerEntry,
     record_result: Optional[RecordResult] = None,
@@ -272,6 +302,11 @@ def format_whatsapp_reply(
     """Return a clean WhatsApp receipt card matching pure English, pure Hausa, or mixed."""
     mode = _lang_mode(entry.language)
     item_label = _format_item_fields(entry.item, entry.quantity, entry.unit, mode)
+    ch_badge = _channel_badge(entry)
+    cust_display = (
+        (record_result.matched_customer_name if record_result and record_result.matched_customer_name else None)
+        or entry.customer_name
+    )
 
     if entry.intent == "sale":
         if mode == "en":
@@ -282,8 +317,8 @@ def format_whatsapp_reply(
                 f"💵 *Total:* {_naira(entry.total_amount)}",
             ]
             if entry.balance_owed > 0:
-                who = f" ({entry.customer_name})" if entry.customer_name else ""
-                lines.append(f"✅ *Paid:* {_naira(entry.amount_paid)}")
+                who = f" ({cust_display})" if cust_display else ""
+                lines.append(f"✅ *Paid:* {_naira(entry.amount_paid)}{ch_badge if entry.amount_paid > 0 else ''}")
                 lines.append(f"📌 *Balance Owed:* {_naira(entry.balance_owed)}{who}")
                 if (
                     record_result
@@ -291,14 +326,16 @@ def format_whatsapp_reply(
                     and record_result.customer_remaining_debt > entry.balance_owed
                 ):
                     lines.append(
-                        f"🧾 *Total owed by {entry.customer_name}:* {_naira(record_result.customer_remaining_debt)}"
+                        f"🧾 *Total owed by {cust_display}:* {_naira(record_result.customer_remaining_debt)}"
                     )
             else:
-                lines.append("✅ *Paid:* In full")
-                if entry.customer_name:
-                    lines.append(f"👤 *Customer:* {entry.customer_name}")
+                lines.append(f"✅ *Paid:* In full{ch_badge}")
+                if cust_display:
+                    lines.append(f"👤 *Customer:* {cust_display}")
             if record_result is not None:
                 lines.append(f"📊 *Today's sales:* {_naira(record_result.today_sales_total)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
@@ -310,8 +347,8 @@ def format_whatsapp_reply(
                 f"💵 *Total:* {_naira(entry.total_amount)}",
             ]
             if entry.balance_owed > 0:
-                who = f" ({entry.customer_name})" if entry.customer_name else ""
-                lines.append(f"✅ *Paid:* {_naira(entry.amount_paid)}")
+                who = f" ({cust_display})" if cust_display else ""
+                lines.append(f"✅ *Paid:* {_naira(entry.amount_paid)}{ch_badge if entry.amount_paid > 0 else ''}")
                 lines.append(f"📌 *Bashi:* {_naira(entry.balance_owed)}{who}")
                 if (
                     record_result
@@ -319,18 +356,19 @@ def format_whatsapp_reply(
                     and record_result.customer_remaining_debt > entry.balance_owed
                 ):
                     lines.append(
-                        f"🧾 *Total bashi ({entry.customer_name}):* {_naira(record_result.customer_remaining_debt)}"
+                        f"🧾 *Total bashi ({cust_display}):* {_naira(record_result.customer_remaining_debt)}"
                     )
             else:
-                lines.append("✅ *Paid:* Cikakke (Full)")
-                if entry.customer_name:
-                    lines.append(f"👤 *Customer:* {entry.customer_name}")
+                lines.append(f"✅ *Paid:* Cikakke{ch_badge}")
+                if cust_display:
+                    lines.append(f"👤 *Customer:* {cust_display}")
             if record_result is not None:
                 lines.append(f"📊 *Today's sales:* {_naira(record_result.today_sales_total)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
-        # Pure Hausa
         lines = [
             "✅ *An Rubuta Ciniki*",
             "",
@@ -338,8 +376,8 @@ def format_whatsapp_reply(
             f"💵 *Jimilla:* {_naira(entry.total_amount)}",
         ]
         if entry.balance_owed > 0:
-            who = f" ({entry.customer_name})" if entry.customer_name else ""
-            lines.append(f"✅ *An biya:* {_naira(entry.amount_paid)}")
+            who = f" ({cust_display})" if cust_display else ""
+            lines.append(f"✅ *An biya:* {_naira(entry.amount_paid)}{ch_badge if entry.amount_paid > 0 else ''}")
             lines.append(f"📌 *Bashi:* {_naira(entry.balance_owed)}{who}")
             if (
                 record_result
@@ -350,11 +388,13 @@ def format_whatsapp_reply(
                     f"🧾 *Jimillar bashin sa:* {_naira(record_result.customer_remaining_debt)}"
                 )
         else:
-            lines.append("✅ *An biya:* Cikakke")
-            if entry.customer_name:
-                lines.append(f"👤 *Kwastoma:* {entry.customer_name}")
+            lines.append(f"✅ *An biya:* Cikakke{ch_badge}")
+            if cust_display:
+                lines.append(f"👤 *Kwastoma:* {cust_display}")
         if record_result is not None:
             lines.append(f"📊 *Cinikin yau:* {_naira(record_result.today_sales_total)}")
+        if entry.confidence == "low":
+            lines.extend(["", _low_confidence_warning(mode)])
         lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
@@ -368,6 +408,8 @@ def format_whatsapp_reply(
             ]
             if record_result is not None:
                 lines.append(f"📊 *Today's expenses:* {_naira(record_result.today_expenses_total)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
@@ -380,6 +422,8 @@ def format_whatsapp_reply(
             ]
             if record_result is not None:
                 lines.append(f"📊 *Today's expenses:* {_naira(record_result.today_expenses_total)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
@@ -391,11 +435,13 @@ def format_whatsapp_reply(
         ]
         if record_result is not None:
             lines.append(f"📊 *Kashe kudin yau:* {_naira(record_result.today_expenses_total)}")
+        if entry.confidence == "low":
+            lines.extend(["", _low_confidence_warning(mode)])
         lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
     if entry.intent == "debt_payment":
-        who = entry.customer_name or ("Kwastoma" if mode == "ha" else "Customer")
+        who = cust_display or ("Kwastoma" if mode == "ha" else "Customer")
         remaining = (
             record_result.customer_remaining_debt
             if record_result and record_result.customer_remaining_debt is not None
@@ -406,13 +452,15 @@ def format_whatsapp_reply(
                 "💰 *Debt Payment Logged*",
                 "",
                 f"👤 *Customer:* {who}",
-                f"💵 *Paid:* {_naira(entry.amount_paid)}",
+                f"💵 *Paid:* {_naira(entry.amount_paid)}{ch_badge}",
             ]
             if remaining is not None:
                 if remaining == 0:
                     lines.append("🎉 *Remaining balance:* ₦0 (Fully cleared!)")
                 else:
                     lines.append(f"📌 *Remaining balance:* {_naira(remaining)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
@@ -421,13 +469,15 @@ def format_whatsapp_reply(
                 "💰 *Biyan Bashi Logged*",
                 "",
                 f"👤 *Customer:* {who}",
-                f"💵 *Paid:* {_naira(entry.amount_paid)}",
+                f"💵 *Paid:* {_naira(entry.amount_paid)}{ch_badge}",
             ]
             if remaining is not None:
                 if remaining == 0:
                     lines.append("🎉 *Remaining bashi:* ₦0 (Cleared!)")
                 else:
                     lines.append(f"📌 *Remaining bashi:* {_naira(remaining)}")
+            if entry.confidence == "low":
+                lines.extend(["", _low_confidence_warning(mode)])
             lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
@@ -435,13 +485,15 @@ def format_whatsapp_reply(
             "💰 *An Rubuta Biyan Bashi*",
             "",
             f"👤 *Sunan Mutum:* {who}",
-            f"💵 *Ya biya:* {_naira(entry.amount_paid)}",
+            f"💵 *Ya biya:* {_naira(entry.amount_paid)}{ch_badge}",
         ]
         if remaining is not None:
             if remaining == 0:
                 lines.append("🎉 *Ragowar bashi:* ₦0 (Ya gama biya!)")
             else:
                 lines.append(f"📌 *Ragowar bashi:* {_naira(remaining)}")
+        if entry.confidence == "low":
+            lines.extend(["", _low_confidence_warning(mode)])
         lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
@@ -469,52 +521,148 @@ def format_whatsapp_reply(
     )
 
 
-def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
-    """Format today's sales, expenses, cash collected, and debt as a clean WhatsApp card."""
+def format_multi_entry_reply(
+    items: list[tuple[LedgerEntry, RecordResult]],
+    language: str = "ha",
+) -> str:
+    """Format 2+ transactions captured from a single voice note into 1 crisp receipt card."""
     mode = _lang_mode(language)
+    count = len(items)
+    any_low = any(e.confidence == "low" for e, _ in items)
+    last_result = items[-1][1]
+
+    if mode == "en":
+        lines = [f"✅ *{count} Entries Logged*", ""]
+    elif mode == "mixed":
+        lines = [f"✅ *{count} Entries Logged (An Rubuta)*", ""]
+    else:
+        lines = [f"✅ *An Rubuta Abubuwa {count}*", ""]
+
+    for idx, (entry, res) in enumerate(items, start=1):
+        label = _format_item_fields(entry.item, entry.quantity, entry.unit, mode)
+        who = res.matched_customer_name or entry.customer_name
+        if entry.intent == "sale":
+            extra = ""
+            if entry.balance_owed > 0:
+                debt_lbl = "Owed" if mode == "en" else "Bashi"
+                who_str = f" — {who}" if who else ""
+                extra = f" ({debt_lbl}: {_naira(entry.balance_owed)}{who_str})"
+            lines.append(f"{idx}. 🛍️ *{label}* — {_naira(entry.total_amount)}{extra}")
+        elif entry.intent == "expense":
+            exp_lbl = "Expense" if mode == "en" else "Kashe kudi"
+            lines.append(f"{idx}. 💸 *{exp_lbl}:* {label} — {_naira(entry.total_amount)}")
+        elif entry.intent == "debt_payment":
+            pay_lbl = "Debt paid" if mode == "en" else "Biyan bashi"
+            rem = (
+                f" (Left: {_naira(res.customer_remaining_debt)})"
+                if mode == "en" and res.customer_remaining_debt is not None
+                else (
+                    f" (Ya rage: {_naira(res.customer_remaining_debt)})"
+                    if res.customer_remaining_debt is not None
+                    else ""
+                )
+            )
+            lines.append(f"{idx}. 💰 *{pay_lbl}:* {who or 'Customer'} — {_naira(entry.amount_paid)}{rem}")
+
+    lines.append("")
+    if mode == "en":
+        lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
+        if any_low:
+            lines.extend(["", _low_confidence_warning(mode)])
+        lines.extend(["", "_Reply *UNDO* to cancel the last entry._"])
+    elif mode == "mixed":
+        lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
+        if any_low:
+            lines.extend(["", _low_confidence_warning(mode)])
+        lines.extend(["", "_Reply *SOKE* or *UNDO* to cancel the last entry._"])
+    else:
+        lines.append(f"📊 *Cinikin yau:* {_naira(last_result.today_sales_total)}")
+        if any_low:
+            lines.extend(["", _low_confidence_warning(mode)])
+        lines.extend(["", "_Aika *SOKE* idan kana son goge na karshe._"])
+
+    return "\n".join(lines)
+
+
+def _summary_title(summary: DailySummary, mode: str) -> str:
+    tf = summary.timeframe
+    shop_suffix = f" — {summary.shop_name}" if summary.shop_name else ""
+    if mode == "en":
+        labels = {
+            "today": "Today's Summary",
+            "yesterday": "Yesterday's Summary",
+            "this_week": "This Week's Summary",
+            "this_month": "This Month's Summary",
+        }
+        return f"📊 *{labels.get(tf, 'Summary')}{shop_suffix}*\n_{summary.date_label}_"
+    if mode == "mixed":
+        labels = {
+            "today": "Today's Summary (Lissafin Yau)",
+            "yesterday": "Yesterday's Summary (Lissafin Jiya)",
+            "this_week": "This Week (Lissafin Mako)",
+            "this_month": "This Month (Lissafin Wata)",
+        }
+        return f"📊 *{labels.get(tf, 'Summary')}{shop_suffix}*\n_{summary.date_label}_"
+    labels = {
+        "today": "Lissafin Yau",
+        "yesterday": "Lissafin Jiya",
+        "this_week": "Lissafin Wannan Satin",
+        "this_month": "Lissafin Wannan Watan",
+    }
+    return f"📊 *{labels.get(tf, 'Lissafi')}{shop_suffix}*\n_{summary.date_label}_"
+
+
+def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
+    """Format sales, Cash vs Transfer/POS split, expenses, and bashi for any timeframe."""
+    mode = _lang_mode(language)
+    header = _summary_title(summary, mode)
+
     if mode == "en":
         lines = [
-            f"📊 *Today's Summary ({summary.date_label})*",
+            header,
             "",
             f"🛍️ *Total Sales:* {_naira(summary.total_sales)} ({summary.sales_count})",
-            f"💵 *Cash Collected (Sales):* {_naira(summary.cash_from_sales)}",
+            f"💵 *Cash Received:* {_naira(summary.cash_collected)}",
+            f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
         ]
         if summary.debt_collected > 0:
-            lines.append(f"💰 *Debt Repaid:* {_naira(summary.debt_collected)}")
+            lines.append(f"💰 *Debt Repaid (incl. above):* {_naira(summary.debt_collected)}")
         lines.extend(
             [
                 f"📌 *New Credit Owed:* {_naira(summary.new_bashi)}",
                 f"💸 *Total Expenses:* {_naira(summary.total_expenses)} ({summary.expenses_count})",
                 "───────────────",
-                f"🏦 *Net Cash in Hand:* {_naira(summary.net_cash_in_hand)}",
+                f"🏦 *Net Balance:* {_naira(summary.net_cash_in_hand)}",
             ]
         )
         return "\n".join(lines)
 
     if mode == "mixed":
         lines = [
-            f"📊 *Today's Summary — Lissafin Yau ({summary.date_label})*",
+            header,
             "",
             f"🛍️ *Total Sales:* {_naira(summary.total_sales)} ({summary.sales_count})",
-            f"💵 *Cash Collected:* {_naira(summary.cash_from_sales)}",
+            f"💵 *Cash Received:* {_naira(summary.cash_collected)}",
+            f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
         ]
         if summary.debt_collected > 0:
-            lines.append(f"💰 *Debt Repaid (Biyan Bashi):* {_naira(summary.debt_collected)}")
+            lines.append(f"💰 *Biyan Bashi (incl. above):* {_naira(summary.debt_collected)}")
         lines.extend(
             [
                 f"📌 *New Bashi:* {_naira(summary.new_bashi)}",
                 f"💸 *Expenses:* {_naira(summary.total_expenses)} ({summary.expenses_count})",
                 "───────────────",
-                f"🏦 *Net Cash in Hand:* {_naira(summary.net_cash_in_hand)}",
+                f"🏦 *Net Balance:* {_naira(summary.net_cash_in_hand)}",
             ]
         )
         return "\n".join(lines)
 
     lines = [
-        f"📊 *Lissafin Yau ({summary.date_label})*",
+        header,
         "",
         f"🛍️ *Jimillar Ciniki:* {_naira(summary.total_sales)} ({summary.sales_count})",
-        f"💵 *Kudin da aka karba:* {_naira(summary.cash_from_sales)}",
+        f"💵 *Kudin Hannu (Cash):* {_naira(summary.cash_collected)}",
+        f"📲 *Transfer / POS:* {_naira(summary.transfer_pos_collected)}",
     ]
     if summary.debt_collected > 0:
         lines.append(f"💰 *Biyan tsohon bashi:* {_naira(summary.debt_collected)}")
@@ -523,7 +671,7 @@ def format_daily_summary(summary: DailySummary, language: str = "ha") -> str:
             f"📌 *Sabon Bashi:* {_naira(summary.new_bashi)}",
             f"💸 *Kashe Kudi:* {_naira(summary.total_expenses)} ({summary.expenses_count})",
             "───────────────",
-            f"🏦 *Kudi a hannu (Net):* {_naira(summary.net_cash_in_hand)}",
+            f"🏦 *Jimillar Kudi (Net):* {_naira(summary.net_cash_in_hand)}",
         ]
     )
     return "\n".join(lines)
@@ -533,20 +681,23 @@ def format_debtor_list(
     debtors: list[DebtorItem],
     language: str = "ha",
     public_base_url: Optional[str] = None,
+    shop_name: Optional[str] = None,
 ) -> str:
-    """Format active debtors with clean short redirect reminder links."""
+    """Format active debtors with shop header and clean short redirect reminder links."""
     mode = _lang_mode(language)
+    shop_suffix = f" — {shop_name}" if shop_name else ""
+
     if not debtors:
         if mode == "en":
-            return "📋 *Debtor List*\n\n✅ Nobody owes you right now!"
+            return f"📋 *Debtor List{shop_suffix}*\n\n✅ Nobody owes you right now!"
         if mode == "mixed":
-            return "📋 *Debtor List (Masu Bashi)*\n\n✅ Nobody owes you right now!"
-        return "📋 *Masu Bashi*\n\n✅ Babu wanda ke da bashi a yanzu!"
+            return f"📋 *Debtor List{shop_suffix}*\n\n✅ Nobody owes you right now!"
+        return f"📋 *Masu Bashi{shop_suffix}*\n\n✅ Babu wanda ke da bashi a yanzu!"
 
     total_owed = sum(d.balance for d in debtors)
     if mode == "en":
         lines = [
-            f"📋 *Debtor List ({len(debtors)})*",
+            f"📋 *Debtor List ({len(debtors)}){shop_suffix}*",
             f"💵 *Total Owed:* {_naira(total_owed)}",
             "",
         ]
@@ -559,7 +710,7 @@ def format_debtor_list(
 
     if mode == "mixed":
         lines = [
-            f"📋 *Masu Bashi ({len(debtors)})*",
+            f"📋 *Masu Bashi ({len(debtors)}){shop_suffix}*",
             f"💵 *Total Owed:* {_naira(total_owed)}",
             "",
         ]
@@ -571,7 +722,7 @@ def format_debtor_list(
         return "\n".join(lines)
 
     lines = [
-        f"📋 *Masu Bashi ({len(debtors)})*",
+        f"📋 *Masu Bashi ({len(debtors)}){shop_suffix}*",
         f"💵 *Jimillar Bashi:* {_naira(total_owed)}",
         "",
     ]

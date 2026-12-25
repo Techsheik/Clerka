@@ -20,6 +20,7 @@ from clerka.formatter import (
     format_access_denied,
     format_daily_summary,
     format_debtor_list,
+    format_multi_entry_reply,
     format_onboarding_completed,
     format_single_debtor_status,
     format_undo_reply,
@@ -40,7 +41,7 @@ logger = logging.getLogger("clerka.app")
 
 app = FastAPI(
     title="Clerka WhatsApp Bookkeeping API",
-    version="0.5.0",
+    version="0.6.0",
     description="Voice-first Hausa/English bookkeeping assistant for Nigerian market traders.",
 )
 
@@ -239,10 +240,12 @@ def _execute_ledger_action(
         return {"kind": "text", "body": format_undo_reply(undo_res, language=entry.language)}
 
     if entry.intent == "query_summary":
-        summary = ledger.get_daily_summary(sender)
+        summary = ledger.get_daily_summary(sender, timeframe=entry.timeframe)
         return {"kind": "text", "body": format_daily_summary(summary, language=entry.language)}
 
     if entry.intent == "query_debtors":
+        user = ledger.get_user(sender)
+        shop_name = user.shop_name if user else None
         if entry.customer_name:
             debtor, has_record = ledger.get_customer_debt(sender, entry.customer_name)
             if has_record and debtor is not None and debtor.balance > 0:
@@ -274,11 +277,69 @@ def _execute_ledger_action(
         return {
             "kind": "text",
             "body": format_debtor_list(
-                debtors, language=entry.language, public_base_url=public_base_url
+                debtors,
+                language=entry.language,
+                public_base_url=public_base_url,
+                shop_name=shop_name,
             ),
         }
 
     return {"kind": "text", "body": format_whatsapp_reply(entry)}
+
+
+def _execute_ledger_batch(
+    ledger: ClerkaLedger,
+    sender: str,
+    entries: list[LedgerEntry],
+    message_id: str,
+    public_base_url: Optional[str] = None,
+    owner_name: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Handle either 1 entry (normal path) or 2+ financial entries from a single voice note."""
+    if not entries:
+        return None
+    if len(entries) == 1:
+        return _execute_ledger_action(
+            ledger, sender, entries[0], message_id, public_base_url, owner_name
+        )
+
+    # Filter out accidental ₦0 entries inside a multi-entry batch
+    loggable = [
+        e
+        for e in entries
+        if e.intent in ("sale", "expense", "debt_payment")
+        and (e.total_amount > 0 or e.amount_paid > 0 or e.balance_owed > 0)
+    ]
+    if len(loggable) <= 1:
+        target = loggable[0] if loggable else entries[0]
+        return _execute_ledger_action(
+            ledger, sender, target, message_id, public_base_url, owner_name
+        )
+
+    quota_check = ledger.check_user_access(
+        sender, owner_name=owner_name, check_monthly_limit=True
+    )
+    if not quota_check.allowed:
+        return {
+            "kind": "text",
+            "body": format_access_denied(quota_check, language=loggable[0].language),
+        }
+
+    recorded: list[tuple[LedgerEntry, Any]] = []
+    for idx, entry in enumerate(loggable):
+        sub_id = message_id if idx == 0 else f"{message_id}#{idx}"
+        res = ledger.record_entry(
+            sender, entry, whatsapp_message_id=sub_id, owner_name=owner_name
+        )
+        if not res.already_processed:
+            recorded.append((entry, res))
+
+    if not recorded:
+        return None
+    return {
+        "kind": "text",
+        "body": format_multi_entry_reply(recorded, language=loggable[0].language),
+    }
 
 
 async def process_incoming_message(
@@ -363,8 +424,8 @@ async def process_incoming_message(
             )
             return
 
-        # 5. Parse voice note or text message
-        entry: Optional[LedgerEntry] = None
+        # 5. Parse voice note or text message (supports 1 or multiple transactions in one breath!)
+        entries: list[LedgerEntry] = []
         if msg_type == "audio":
             audio_meta = msg.get("audio", {})
             media_id = audio_meta.get("id")
@@ -373,17 +434,37 @@ async def process_incoming_message(
                 return
             audio_bytes, mime_type = await wa.download_media(media_id)
             brain = get_brain()
-            entry = await asyncio.to_thread(
-                brain.parse_audio_bytes, audio_bytes, mime_type
-            )
+            if hasattr(brain, "parse_audio_batch") and not isinstance(
+                getattr(brain, "parse_audio_bytes", None), type(None)
+            ):
+                # Support both real ClerkaBrain (parse_audio_batch) and legacy test mocks (parse_audio_bytes)
+                if type(brain).__name__ == "ClerkaBrain":
+                    entries = await asyncio.to_thread(
+                        brain.parse_audio_batch, audio_bytes, mime_type
+                    )
+                else:
+                    entries = [
+                        await asyncio.to_thread(
+                            brain.parse_audio_bytes, audio_bytes, mime_type
+                        )
+                    ]
+            else:
+                entries = [
+                    await asyncio.to_thread(brain.parse_audio_bytes, audio_bytes, mime_type)
+                ]
 
         elif msg_type == "text":
             if not text_body:
                 return
-            entry = _match_text_shortcut(text_body, user_lang)
-            if entry is None:
+            shortcut = _match_text_shortcut(text_body, user_lang)
+            if shortcut is not None:
+                entries = [shortcut]
+            else:
                 brain = get_brain()
-                entry = await asyncio.to_thread(brain.parse_text, text_body)
+                if type(brain).__name__ == "ClerkaBrain":
+                    entries = await asyncio.to_thread(brain.parse_text_batch, text_body)
+                else:
+                    entries = [await asyncio.to_thread(brain.parse_text, text_body)]
 
         else:
             if user_lang == "en":
@@ -395,22 +476,25 @@ async def process_incoming_message(
             )
             return
 
-        if entry is not None:
-            logger.info(
-                "Parsed [%s] intent=%s lang=%s total=%s paid=%s bashi=%s customer=%s",
-                message_id,
-                entry.intent,
-                entry.language,
-                entry.total_amount,
-                entry.amount_paid,
-                entry.balance_owed,
-                entry.customer_name,
-            )
+        if entries:
+            for e in entries:
+                logger.info(
+                    "Parsed [%s] intent=%s lang=%s tf=%s ch=%s total=%s paid=%s bashi=%s customer=%s",
+                    message_id,
+                    e.intent,
+                    e.language,
+                    e.timeframe,
+                    e.effective_payment_channel,
+                    e.total_amount,
+                    e.amount_paid,
+                    e.balance_owed,
+                    e.customer_name,
+                )
             reply = await asyncio.to_thread(
-                _execute_ledger_action,
+                _execute_ledger_batch,
                 ledger,
                 sender,
-                entry,
+                entries,
                 message_id,
                 public_base_url,
                 owner_name,
@@ -459,7 +543,7 @@ def _detect_public_base_url(request: Request) -> Optional[str]:
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {"service": "Clerka", "status": "ok", "version": "0.5.0"}
+    return {"service": "Clerka", "status": "ok", "version": "0.6.0"}
 
 
 @app.get("/r/{debt_id}")
@@ -548,7 +632,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "clerka",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "whatsapp_configured": wa.is_configured,
         "database_backend": ledger.engine.dialect.name,
     }

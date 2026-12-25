@@ -1,4 +1,4 @@
-"""Structured output schema for Clerka voice & text bookkeeping entries."""
+"""Structured output schema for Clerka voice & text bookkeeping entries (single & multi-entry)."""
 
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, model_validator
@@ -23,21 +23,23 @@ PaymentMethod = Literal[
     "unknown",
 ]
 
+PaymentChannel = Literal["cash", "transfer", "pos", "unknown"]
+TimeframeType = Literal["today", "yesterday", "this_week", "this_month"]
 LanguageCode = Literal["ha", "en", "pcm", "mixed"]
 ConfidenceLevel = Literal["high", "medium", "low"]
 
 
 class LedgerEntry(BaseModel):
-    """Exact financial record extracted from a trader's voice note or text message."""
+    """Exact financial record or query extracted from a trader's voice note or text message."""
 
     intent: IntentType = Field(
         description=(
             "The trader's intent: "
-            "'sale' (sold goods/services, whether cash, transfer, or credit/bashi), "
+            "'sale' (sold goods/services, whether cash, transfer, POS, or credit/bashi), "
             "'expense' (bought stock, fuel, food, transport, shop cost), "
             "'debt_payment' (a customer paid back previous debt/bashi), "
-            "'query_summary' (asking for today's sales/profit/summary), "
-            "'query_debtors' (asking who owes money/bashi), "
+            "'query_summary' (asking for sales/profit/summary for today, yesterday, this week, or this month), "
+            "'query_debtors' (asking who owes money/bashi or checking a specific customer's debt), "
             "'undo' (cancelling/deleting the last entry), "
             "'unknown' (not a bookkeeping message or unintelligible)."
         )
@@ -78,13 +80,21 @@ class LedgerEntry(BaseModel):
     )
     payment_method: PaymentMethod = Field(
         default="unknown",
-        description="Payment method inferred from message: 'cash', 'transfer', 'pos', 'credit' (full bashi), 'partial' (paid part, owes part), or 'unknown'.",
+        description="Overall payment status: 'cash', 'transfer', 'pos', 'credit' (full bashi), 'partial' (paid part, owes part), or 'unknown'.",
+    )
+    payment_channel: PaymentChannel = Field(
+        default="unknown",
+        description="How the paid portion was received/paid: 'cash', 'transfer' (bank transfer/OPay/PalmPay/Moniepoint transfer), 'pos' (POS card), or 'unknown'. Set this even on partial credit sales!",
+    )
+    timeframe: TimeframeType = Field(
+        default="today",
+        description="For 'query_summary' only: 'today' (yau), 'yesterday' (jiya), 'this_week' (wannan satin), or 'this_month' (wannan watan). Default 'today'.",
     )
     language: LanguageCode = Field(
         description="Primary language spoken: 'ha' (Hausa), 'en' (English), 'pcm' (Nigerian Pidgin), or 'mixed' (Hausa/English code-switching)."
     )
     confidence: ConfidenceLevel = Field(
-        description="Extraction confidence: 'high' if audio/numbers are crystal clear, 'medium' if slightly noisy or inferred, 'low' if unclear/ambiguous."
+        description="Extraction confidence: 'high' if audio/numbers are crystal clear, 'medium' if slightly noisy or inferred, 'low' if noisy/unclear/uncertain amount."
     )
     notes: Optional[str] = Field(
         default=None,
@@ -93,18 +103,17 @@ class LedgerEntry(BaseModel):
 
     @model_validator(mode="after")
     def normalize_amounts(self) -> "LedgerEntry":
-        """Enforce basic Naira arithmetic consistency for sales and expenses."""
+        """Enforce Naira arithmetic consistency and normalize payment channel."""
+        if self.payment_channel == "unknown" and self.payment_method in ("cash", "transfer", "pos"):
+            self.payment_channel = self.payment_method
+
         if self.intent == "sale":
-            # If trader gave paid + balance but total was 0, compute total.
             if self.total_amount == 0 and (self.amount_paid > 0 or self.balance_owed > 0):
                 self.total_amount = self.amount_paid + self.balance_owed
-            # If trader gave total and paid (partial), compute balance_owed.
             elif self.total_amount > 0 and self.balance_owed == 0 and 0 < self.amount_paid < self.total_amount:
                 self.balance_owed = self.total_amount - self.amount_paid
-            # If trader gave total and balance_owed, compute amount_paid.
             elif self.total_amount > 0 and self.amount_paid == 0 and 0 < self.balance_owed < self.total_amount:
                 self.amount_paid = self.total_amount - self.balance_owed
-            # If trader stated a cash sale with total only (no credit mentioned).
             elif (
                 self.total_amount > 0
                 and self.amount_paid == 0
@@ -124,3 +133,25 @@ class LedgerEntry(BaseModel):
             elif self.total_amount == 0 and self.amount_paid > 0:
                 self.total_amount = self.amount_paid
         return self
+
+    @property
+    def effective_payment_channel(self) -> str:
+        """Return 'transfer', 'pos', 'cash', 'credit', or 'unknown' for clean summary splitting."""
+        if self.payment_channel in ("transfer", "pos", "cash"):
+            return self.payment_channel
+        if self.payment_method in ("transfer", "pos", "cash", "credit"):
+            return self.payment_method
+        return "unknown"
+
+
+class LedgerBatch(BaseModel):
+    """Wrapper allowing a single voice note to contain 1 or more distinct bookkeeping entries."""
+
+    entries: list[LedgerEntry] = Field(
+        min_length=1,
+        description=(
+            "List of 1 or more structured bookkeeping entries extracted from the trader's message. "
+            "If the trader mentions multiple separate transactions in one voice note (e.g., a sale AND an expense, "
+            "or two sales to different customers), return EACH as its own item in this list."
+        ),
+    )
