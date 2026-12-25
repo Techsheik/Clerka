@@ -316,9 +316,10 @@ async def process_incoming_message(
             )
             return
 
-        # 3. Greeting -> Language-matched Welcome + ask Shop Name if unregistered
+        # 3. Greeting -> Language-matched Welcome (or personalized 'Welcome back, <Shop>!')
         if msg_type == "text" and greeting_lang is not None:
-            needs_shop = not (access.user and access.user.shop_name)
+            saved_shop = access.user.shop_name if access.user else None
+            needs_shop = not bool(saved_shop)
             await asyncio.to_thread(
                 ledger.touch_user_onboarding,
                 sender,
@@ -328,7 +329,11 @@ async def process_incoming_message(
             )
             await wa.send_text_message(
                 to=sender,
-                body=format_welcome_message(language=greeting_lang, ask_shop_name=needs_shop),
+                body=format_welcome_message(
+                    language=greeting_lang,
+                    ask_shop_name=needs_shop,
+                    shop_name=saved_shop,
+                ),
                 reply_to_message_id=message_id,
             )
             return

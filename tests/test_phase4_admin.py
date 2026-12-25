@@ -122,6 +122,20 @@ def run_tests() -> None:
         assert user.status == "trial" and user.monthly_limit == 150
         print("[PASS] 5. Shop name + WhatsApp profile name saved automatically to Neon/DB")
 
+        # 5b. Returning registered shop says 'Hello' -> Personalized 'Welcome back, Bello Fabrics!'
+        mock_wa.send_text_message.reset_mock()
+        r = client.post(
+            "/webhook",
+            json=_payload(
+                {"from": phone, "id": "wamid.hello2", "type": "text", "text": {"body": "Hello"}},
+                profile_name="Alhaji Bello",
+            ),
+        )
+        assert r.status_code == 200
+        body2 = mock_wa.send_text_message.await_args.kwargs["body"]
+        assert "Welcome back, Bello Fabrics!" in body2
+        print("[PASS] 5b. Returning shop gets personalized 'Welcome back, Bello Fabrics!' greeting")
+
         # 6. Admin Panel HTML & Admin APIs (block -> rejected -> activate pro -> allowed)
         r_ui = client.get("/admin")
         assert r_ui.status_code == 200 and "Clerka Admin Panel" in r_ui.text

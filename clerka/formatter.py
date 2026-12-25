@@ -82,9 +82,45 @@ def build_short_reminder_link(
     return build_debt_reminder_link(debtor, language=language)
 
 
-def format_welcome_message(language: str = "ha", ask_shop_name: bool = False) -> str:
-    """Language-matched welcome card (pure English, pure Hausa, or mixed)."""
+def format_welcome_message(
+    language: str = "ha",
+    ask_shop_name: bool = False,
+    shop_name: Optional[str] = None,
+) -> str:
+    """Language-matched welcome card (personalized 'Welcome back' for registered shops)."""
     mode = _lang_mode(language)
+
+    # Returning registered shop -> crisp personalized Welcome Back!
+    if shop_name and not ask_shop_name:
+        if mode == "en":
+            return "\n".join(
+                [
+                    f"👋 *Welcome back, {shop_name}!*",
+                    "",
+                    "🎙️ Ready whenever you are — send a *voice note* or *text* to log sales, expenses, or debt payments.",
+                    "",
+                    "⚡ *Quick commands:* *SUMMARY* · *DEBTORS* · *UNDO*",
+                ]
+            )
+        if mode == "mixed":
+            return "\n".join(
+                [
+                    f"👋 *Barka da dawowa, {shop_name}!*",
+                    "",
+                    "🎙️ Ready whenever you are — send a *voice note* a Hausa ko English don rubuta ciniki ko expenses.",
+                    "",
+                    "⚡ *Quick commands:* *LISSAFI* · *BASHI* · *SOKE*",
+                ]
+            )
+        return "\n".join(
+            [
+                f"👋 *Barka da dawowa, {shop_name}!*",
+                "",
+                "🎙️ Aika *muryar magana (voice note)* ko *rubutu* don rubuta ciniki, kashe kudi, ko biyan bashi.",
+                "",
+                "⚡ *Saurin umarni:* *LISSAFI* · *BASHI* · *SOKE*",
+            ]
+        )
 
     if mode == "en":
         lines = [
