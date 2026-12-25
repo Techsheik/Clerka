@@ -57,7 +57,33 @@ _UNDO_WORDS = {"soke", "goge", "undo", "cancel"}
 _SUMMARY_WORDS = {"summary", "lissafi", "lissafin yau", "report"}
 _DEBTOR_WORDS = {"debtors", "bashi", "masu bashi", "debtor"}
 _EN_GREETINGS = {"hi", "hello", "helo", "hey", "yo", "help", "start", "good morning", "good afternoon", "good evening", "morning", "evening"}
-_HA_GREETINGS = {"salam", "salamu alaikum", "assalamu alaikum", "asalamu alaikum", "sannu", "sanu", "taimako", "barka da zuwa", "ina kwana", "ina wuni", "barka da safiya", "barka da yamma"}
+_HA_GREETINGS = {
+    "salam",
+    "salama",
+    "slm",
+    "salamu alaikum",
+    "assalamu alaikum",
+    "asalamu alaikum",
+    "sannu",
+    "sanu",
+    "sannu da aiki",
+    "sanu da aiki",
+    "sannu da zuwa",
+    "barka",
+    "barka dai",
+    "barka da safe",
+    "barka da safiya",
+    "barka da rana",
+    "barka da yamma",
+    "barka da aiki",
+    "barka da warhaka",
+    "barka da zuwa",
+    "ina kwana",
+    "ina wuni",
+    "ya aiki",
+    "yaya aiki",
+    "taimako",
+}
 
 
 def _detect_greeting_language(text_body: str) -> Optional[str]:
