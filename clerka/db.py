@@ -73,6 +73,9 @@ class Transaction(Base):
     whatsapp_message_id: Mapped[Optional[str]] = mapped_column(
         String(128), unique=True, nullable=True, index=True
     )
+    bot_reply_message_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, index=True
+    )
     intent: Mapped[str] = mapped_column(String(32), index=True)
     item: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     quantity: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -166,6 +169,17 @@ def _ensure_user_columns(engine: Engine) -> None:
         )
 
 
+def _ensure_transaction_columns(engine: Engine) -> None:
+    """Safely add bot_reply_message_id to pre-existing transactions tables for swipe-to-reply undo/edit."""
+    inspector = inspect(engine)
+    if "transactions" not in inspector.get_table_names():
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("transactions")}
+    if "bot_reply_message_id" not in existing_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE transactions ADD COLUMN bot_reply_message_id VARCHAR(128)"))
+
+
 def init_db(database_url: Optional[str] = None) -> tuple[Engine, sessionmaker[Session]]:
     """Create SQLAlchemy engine, ensure tables & columns exist, and return (engine, SessionLocal)."""
     url = get_database_url(database_url)
@@ -177,5 +191,6 @@ def init_db(database_url: Optional[str] = None) -> tuple[Engine, sessionmaker[Se
     engine = create_engine(url, **engine_kwargs)
     Base.metadata.create_all(bind=engine)
     _ensure_user_columns(engine)
+    _ensure_transaction_columns(engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     return engine, session_factory

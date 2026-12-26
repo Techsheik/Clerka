@@ -28,8 +28,11 @@ class FakeWhatsApp:
     async def send_text_message(
         self, to: str, body: str, reply_to_message_id: Optional[str] = None
     ) -> dict[str, Any]:
-        self.sent_texts.append({"to": to, "body": body, "reply_to": reply_to_message_id})
-        return {"ok": True}
+        bot_id = f"wamid.bot.{len(self.sent_texts) + 1}"
+        self.sent_texts.append(
+            {"to": to, "body": body, "reply_to": reply_to_message_id, "bot_id": bot_id}
+        )
+        return {"messages": [{"id": bot_id}]}
 
     async def send_cta_url_message(
         self,
@@ -998,6 +1001,152 @@ def test_13_targeted_single_item_undo() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_14_swipe_to_reply_undo_and_edit() -> None:
+    from datetime import datetime, timedelta, timezone
+    from clerka.db import Transaction
+
+    tmp_db = ROOT / "tests" / "_tmp_v08_swipe.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        rice_50k = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Rice",
+                    quantity=1,
+                    unit="bag",
+                    total_amount=50000,
+                    amount_paid=50000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="Sold 1 bag of rice 50k",
+                )
+            ]
+        )
+        rice_60k = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Rice",
+                    quantity=1,
+                    unit="bag",
+                    total_amount=60000,
+                    amount_paid=60000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="Sold 1 bag of rice 60k",
+                )
+            ]
+        )
+        tomato_maggi = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Tomato",
+                    total_amount=30000,
+                    amount_paid=30000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="Tomato 30k and 4 maggi 6k",
+                ),
+                LedgerEntry(
+                    intent="sale",
+                    item="Maggi",
+                    quantity=4,
+                    unit="packs",
+                    total_amount=6000,
+                    amount_paid=6000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="Tomato 30k and 4 maggi 6k",
+                ),
+            ]
+        )
+        edit_intent = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="edit_last",
+                    language="en",
+                    confidence="high",
+                    transcript="Change it to 75k",
+                )
+            ]
+        )
+        rice_75k = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Rice",
+                    quantity=1,
+                    unit="bag",
+                    total_amount=75000,
+                    amount_paid=75000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="Sold 1 bag of rice 75k",
+                )
+            ]
+        )
+
+        brain = SequenceBrain([rice_50k, tomato_maggi, rice_60k, edit_intent, rice_75k])
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        # Log 3 messages: Rice 50k (old!), Tomato+Maggi 36k, Rice 60k (newest!)
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.old_rice", "Rice 50k")))
+        bot_old_rice_id = wa.sent_texts[0]["bot_id"]
+
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.mid_batch", "Tomato 30k and 4 maggi 6k")))
+        bot_mid_batch_id = wa.sent_texts[1]["bot_id"]
+
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.new_rice", "Rice 60k")))
+        assert ledger.get_daily_summary(phone).total_sales == 146000
+
+        # 1. Swipe-reply 'Undo 2' on Clerka's older 2-item receipt -> removes ONLY Maggi (₦6k)!
+        swipe_u2 = {**_text_msg(phone, "wamid.sw1", "Undo 2"), "context": {"id": bot_mid_batch_id}}
+        asyncio.run(clerka_app.process_incoming_message(swipe_u2))
+        assert "Maggi (4 packs)" in wa.sent_texts[3]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 140000
+
+        # 2. Swipe-reply 'Undo' on trader's own older 'wamid.old_rice' -> removes ONLY ₦50k Rice, keeps newer ₦60k Rice!
+        swipe_old = {**_text_msg(phone, "wamid.sw2", "Undo"), "context": {"id": "wamid.old_rice"}}
+        asyncio.run(clerka_app.process_incoming_message(swipe_old))
+        assert "₦50,000" in wa.sent_texts[4]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 90000  # 30k Tomato + 60k newer Rice!
+
+        # 3. Swipe-reply 'Undo' AGAIN on the same already-cancelled bubble -> 'Already Cancelled', untouched!
+        swipe_again = {**_text_msg(phone, "wamid.sw3", "Undo"), "context": {"id": bot_old_rice_id}}
+        asyncio.run(clerka_app.process_incoming_message(swipe_again))
+        assert "Already Cancelled" in wa.sent_texts[5]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 90000
+
+        # 4. Backdate newer Rice 60k to 2 hours ago, then swipe-reply 'Change it to 75k' -> bypasses 15m cap & preserves timestamp!
+        old_ts = datetime.now(timezone.utc) - timedelta(hours=2)
+        with ledger.session_factory() as session:
+            tx = session.query(Transaction).filter(Transaction.whatsapp_message_id == "wamid.new_rice").one()
+            tx.created_at = old_ts
+            session.commit()
+
+        swipe_edit = {**_text_msg(phone, "wamid.sw4", "Change it to 75k"), "context": {"id": "wamid.new_rice"}}
+        asyncio.run(clerka_app.process_incoming_message(swipe_edit))
+        assert "Entry Updated" in wa.sent_texts[6]["body"]
+        assert "₦75,000" in wa.sent_texts[6]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 105000  # 30k Tomato + 75k edited Rice!
+
+        # Verify preserved timestamp on the edited row
+        with ledger.session_factory() as session:
+            edited = session.query(Transaction).filter(Transaction.whatsapp_message_id == "wamid.sw4").one()
+            assert edited.created_at.replace(tzinfo=timezone.utc) == old_ts
+        print("PASS: test_14_swipe_to_reply_undo_and_edit")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -1012,4 +1161,5 @@ if __name__ == "__main__":
     test_11_three_minute_soft_duplicate_warning()
     test_12_undo_cancels_entire_multi_entry_message()
     test_13_targeted_single_item_undo()
-    print("\nALL 13 v0.7.0 TESTS PASSED!")
+    test_14_swipe_to_reply_undo_and_edit()
+    print("\nALL 14 v0.8.0 TESTS PASSED!")

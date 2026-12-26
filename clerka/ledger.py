@@ -501,6 +501,7 @@ class ClerkaLedger:
         entry: LedgerEntry,
         whatsapp_message_id: Optional[str] = None,
         owner_name: Optional[str] = None,
+        created_at_override: Optional[datetime] = None,
     ) -> RecordResult:
         """Persist a sale, expense, or debt_payment and update customer bashi atomically."""
         with self.session_factory() as session:
@@ -574,7 +575,7 @@ class ClerkaLedger:
                 payment_method=entry.effective_payment_channel,
                 language=entry.language,
                 transcript=entry.transcript,
-                created_at=now_utc,
+                created_at=created_at_override or now_utc,
             )
             session.add(tx)
             session.flush()
@@ -765,6 +766,182 @@ class ClerkaLedger:
                 customer_remaining_debt=remaining_debt,
                 cancelled_batch=[target],
                 today_sales_total=sales_total,
+            )
+
+    def attach_bot_reply_id(
+        self, user_phone: str, source_message_id: str, bot_reply_message_id: str
+    ) -> None:
+        """Link Clerka's outgoing WhatsApp receipt ID to the logged transaction(s) for swipe-to-reply."""
+        if not source_message_id or not bot_reply_message_id:
+            return
+        base_id = source_message_id.split("#", 1)[0]
+        with self.session_factory() as session:
+            rows = (
+                session.execute(
+                    select(Transaction).where(
+                        Transaction.user_phone == user_phone,
+                        (Transaction.whatsapp_message_id == base_id)
+                        | (Transaction.whatsapp_message_id.like(f"{base_id}#%")),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                row.bot_reply_message_id = bot_reply_message_id
+            session.commit()
+
+    def find_transactions_by_context_id(
+        self,
+        user_phone: str,
+        context_message_id: str,
+        include_cancelled: bool = False,
+    ) -> list[Transaction]:
+        """Find transaction(s) linked to a swiped WhatsApp bubble (either trader's message OR Clerka's receipt)."""
+        if not context_message_id:
+            return []
+        base_id = context_message_id.split("#", 1)[0]
+        with self.session_factory() as session:
+            conditions = [
+                Transaction.user_phone == user_phone,
+                (Transaction.whatsapp_message_id == base_id)
+                | (Transaction.whatsapp_message_id.like(f"{base_id}#%"))
+                | (Transaction.bot_reply_message_id == context_message_id),
+            ]
+            if not include_cancelled:
+                conditions.append(Transaction.is_cancelled == False)  # noqa: E712
+            rows = (
+                session.execute(select(Transaction).where(*conditions).order_by(Transaction.id))
+                .scalars()
+                .all()
+            )
+            return list(rows)
+
+    def undo_transaction_by_id(self, user_phone: str, tx_id: int) -> UndoResult:
+        """Cancel one exact active transaction by primary key and roll back any debt change."""
+        with self.session_factory() as session:
+            tx = session.get(Transaction, tx_id)
+            if tx is None or tx.user_phone != user_phone or tx.is_cancelled:
+                return UndoResult(cancelled=None)
+
+            tx.is_cancelled = True
+            remaining_debt: Optional[int] = None
+            if tx.intent == "sale" and tx.balance_owed > 0:
+                debtor_name = tx.customer_name or "Unknown Customer"
+                remaining_debt, _ = self._adjust_debt(
+                    session, user_phone, debtor_name, -tx.balance_owed
+                )
+            elif tx.intent == "debt_payment" and tx.amount_paid > 0 and tx.customer_name:
+                remaining_debt, _ = self._adjust_debt(
+                    session, user_phone, tx.customer_name, +tx.amount_paid
+                )
+
+            session.flush()
+            sales_total, _ = self._compute_today_totals(session, user_phone)
+            session.commit()
+            return UndoResult(
+                cancelled=tx,
+                customer_remaining_debt=remaining_debt,
+                cancelled_batch=[tx],
+                today_sales_total=sales_total,
+            )
+
+    def undo_by_context(
+        self,
+        user_phone: str,
+        context_message_id: str,
+        target_index: Optional[int] = None,
+        target_item: Optional[str] = None,
+        target_customer: Optional[str] = None,
+    ) -> tuple[UndoResult, str]:
+        """Cancel transaction(s) belonging to a swiped WhatsApp message. Returns (UndoResult, status)."""
+        if not context_message_id:
+            return UndoResult(cancelled=None), "not_found"
+        base_id = context_message_id.split("#", 1)[0]
+        with self.session_factory() as session:
+            all_rows = (
+                session.execute(
+                    select(Transaction)
+                    .where(
+                        Transaction.user_phone == user_phone,
+                        (Transaction.whatsapp_message_id == base_id)
+                        | (Transaction.whatsapp_message_id.like(f"{base_id}#%"))
+                        | (Transaction.bot_reply_message_id == context_message_id),
+                    )
+                    .order_by(Transaction.id)
+                )
+                .scalars()
+                .all()
+            )
+            if not all_rows:
+                return UndoResult(cancelled=None), "not_found"
+
+            active_rows = [r for r in all_rows if not r.is_cancelled]
+            if not active_rows:
+                return UndoResult(cancelled=None), "already_cancelled"
+
+            to_cancel: list[Transaction] = []
+            if target_index is not None and target_index >= 1:
+                if 1 <= target_index <= len(all_rows):
+                    chosen = all_rows[target_index - 1]
+                    if chosen.is_cancelled:
+                        return UndoResult(cancelled=None), "already_cancelled"
+                    to_cancel = [chosen]
+                else:
+                    return UndoResult(cancelled=None), "target_not_in_batch"
+            elif target_item or target_customer:
+                item_q = " ".join((target_item or "").strip().lower().split())
+                cust_q = canonical_customer_name(target_customer or "")
+                for row in active_rows:
+                    row_item = " ".join((row.item or "").strip().lower().split())
+                    row_cust = canonical_customer_name(row.customer_name or "")
+                    item_ok = (
+                        not item_q
+                        or (row_item and (item_q in row_item or row_item in item_q))
+                        or (
+                            not cust_q
+                            and row_cust
+                            and (
+                                canonical_customer_name(item_q) in row_cust
+                                or row_cust in canonical_customer_name(item_q)
+                            )
+                        )
+                    )
+                    cust_ok = not cust_q or (
+                        row_cust and (cust_q in row_cust or row_cust in cust_q)
+                    )
+                    if item_ok and cust_ok:
+                        to_cancel = [row]
+                        break
+                if not to_cancel:
+                    return UndoResult(cancelled=None), "target_not_in_batch"
+            else:
+                to_cancel = active_rows
+
+            remaining_debt: Optional[int] = None
+            for item in to_cancel:
+                item.is_cancelled = True
+                if item.intent == "sale" and item.balance_owed > 0:
+                    debtor_name = item.customer_name or "Unknown Customer"
+                    remaining_debt, _ = self._adjust_debt(
+                        session, user_phone, debtor_name, -item.balance_owed
+                    )
+                elif item.intent == "debt_payment" and item.amount_paid > 0 and item.customer_name:
+                    remaining_debt, _ = self._adjust_debt(
+                        session, user_phone, item.customer_name, +item.amount_paid
+                    )
+
+            session.flush()
+            sales_total, _ = self._compute_today_totals(session, user_phone)
+            session.commit()
+            return (
+                UndoResult(
+                    cancelled=to_cancel[-1],
+                    customer_remaining_debt=remaining_debt,
+                    cancelled_batch=to_cancel,
+                    today_sales_total=sales_total,
+                ),
+                "cancelled",
             )
 
     def get_daily_summary(

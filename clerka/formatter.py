@@ -1102,6 +1102,40 @@ def format_undo_reply(
     return "\n".join(lines)
 
 
+def format_swipe_status(status: str, language: str = "ha", missing_target: Optional[str] = None) -> str:
+    """Clear reply when a user swipes-to-reply on an already-cancelled or non-transaction message."""
+    mode = _lang_mode(language)
+    if status == "already_cancelled":
+        if mode == "en":
+            return "ℹ️ *Already Cancelled*\n\nThat entry was already removed earlier — nothing else was touched."
+        if mode == "mixed":
+            return "ℹ️ *Already Cancelled*\n\nAn riga an soke wannan rubutun da baya — nothing else was touched."
+        return "ℹ️ *An Riga An Soke*\n\nAn riga an goge wannan rubutun da baya — ba a taba wani abu ba."
+    if status == "target_not_in_batch" and missing_target:
+        if mode == "en":
+            return f"ℹ️ *Not Found in That Message*\n\nI couldn't find *{missing_target}* in the message you replied to."
+        if mode == "mixed":
+            return f"ℹ️ *Not Found in That Message*\n\nBan samu *{missing_target}* a cikin sakon da ka amsa ba."
+        return f"ℹ️ *Ba a Samu Ba*\n\nBan samu *{missing_target}* a cikin sakon da ka nuna ba."
+    if mode == "en":
+        return (
+            "ℹ️ *No Logged Entry Found*\n\n"
+            "The message you replied to isn't a logged sale, expense, or payment — nothing was changed.\n"
+            "_Swipe-reply directly on a *Sale/Expense Logged* card or your original log message._"
+        )
+    if mode == "mixed":
+        return (
+            "ℹ️ *No Logged Entry Found*\n\n"
+            "Sakon da ka amsa ba rubutun ciniki ko kashe kudi ba ne — nothing was changed.\n"
+            "_Swipe-reply directly on a *Sale/Expense Logged* card or your original message._"
+        )
+    return (
+        "ℹ️ *Ba a Samu Rubutun Ciniki Ba*\n\n"
+        "Sakon da ka nuna ba rubutun ciniki ko kashe kudi ba ne — ba a taba komai ba.\n"
+        "_Amsa kai tsaye a kan katin *An Rubuta* ko sakonka na asali._"
+    )
+
+
 def synthesize_missing_price_question(entry: LedgerEntry) -> Optional[str]:
     """Build a friendly price follow-up if Gemini parsed a ₦0 sale/expense but omitted incomplete_note."""
     if entry.intent not in ("sale", "expense"):

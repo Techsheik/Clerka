@@ -32,6 +32,7 @@ from clerka.formatter import (
     format_send_reminder_help,
     format_single_debtor_status,
     format_single_reminder_cta_body,
+    format_swipe_status,
     format_undo_reply,
     format_welcome_message,
     format_whatsapp_reply,
@@ -51,7 +52,7 @@ logger = logging.getLogger("clerka.app")
 
 app = FastAPI(
     title="Clerka WhatsApp Bookkeeping API",
-    version="0.7.0",
+    version="0.8.0",
     description="Voice-first Hausa/English bookkeeping assistant for Nigerian market traders.",
 )
 
@@ -293,6 +294,7 @@ def _execute_ledger_action(
     public_base_url: Optional[str] = None,
     owner_name: Optional[str] = None,
     force_text: bool = False,
+    reply_context_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Execute DB action (with monthly quota check for new logs) and return reply payload dict."""
     # Safety guardrail: never log a ₦0 debt_payment; if a customer name was mentioned, treat as debt check!
@@ -358,20 +360,41 @@ def _execute_ledger_action(
         if result.already_processed:
             logger.info("Skipping duplicate message %s (already in DB)", message_id)
             return None
-        return {"kind": "text", "body": format_whatsapp_reply(entry, record_result=result)}
+        return {
+            "kind": "text",
+            "body": format_whatsapp_reply(entry, record_result=result),
+            "attach_to_source_id": message_id,
+        }
 
     if entry.intent == "undo":
+        missing_lbl = (
+            f"#{entry.undo_index}"
+            if entry.undo_index is not None
+            else (entry.item or entry.customer_name)
+        )
+        if reply_context_id:
+            undo_res, status = ledger.undo_by_context(
+                sender,
+                reply_context_id,
+                target_index=entry.undo_index,
+                target_item=entry.item,
+                target_customer=entry.customer_name,
+            )
+            if status == "cancelled":
+                return {"kind": "text", "body": format_undo_reply(undo_res, language=entry.language)}
+            return {
+                "kind": "text",
+                "body": format_swipe_status(
+                    status, language=entry.language, missing_target=missing_lbl
+                ),
+            }
+
         if entry.undo_index is not None or entry.item or entry.customer_name:
             undo_res = ledger.undo_specific(
                 sender,
                 target_index=entry.undo_index,
                 target_item=entry.item,
                 target_customer=entry.customer_name,
-            )
-            missing_lbl = (
-                f"#{entry.undo_index}"
-                if entry.undo_index is not None
-                else (entry.item or entry.customer_name)
             )
             return {
                 "kind": "text",
@@ -523,6 +546,7 @@ def _execute_ledger_batch(
     public_base_url: Optional[str] = None,
     owner_name: Optional[str] = None,
     incomplete_note: Optional[str] = None,
+    reply_context_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Handle 1 entry, 2+ financial entries, OR multi-query messages in a single WhatsApp reply."""
     if not entries:
@@ -540,7 +564,13 @@ def _execute_ledger_batch(
 
     if len(entries) == 1:
         res = _execute_ledger_action(
-            ledger, sender, entries[0], message_id, public_base_url, owner_name
+            ledger,
+            sender,
+            entries[0],
+            message_id,
+            public_base_url,
+            owner_name,
+            reply_context_id=reply_context_id,
         )
         if res and res["kind"] == "text" and incomplete_note:
             res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
@@ -573,12 +603,19 @@ def _execute_ledger_batch(
             "body": format_multi_entry_reply(
                 recorded, language=loggable[0].language, incomplete_note=incomplete_note
             ),
+            "attach_to_source_id": message_id,
         }
 
     # Single meaningful action among mixed entries
     if len(meaningful) == 1:
         res = _execute_ledger_action(
-            ledger, sender, meaningful[0], message_id, public_base_url, owner_name
+            ledger,
+            sender,
+            meaningful[0],
+            message_id,
+            public_base_url,
+            owner_name,
+            reply_context_id=reply_context_id,
         )
         if res and res["kind"] == "text" and incomplete_note:
             res["body"] = f"{res['body']}\n\n💬 _{incomplete_note}_"
@@ -587,6 +624,7 @@ def _execute_ledger_batch(
     # Multi-query / mixed-intent combiner (e.g., 'List what I sold yesterday AND who owes me') -> 1 reply!
     if len(meaningful) >= 2:
         bodies: list[str] = []
+        attach_id: Optional[str] = None
         for idx, entry in enumerate(meaningful):
             sub_id = message_id if idx == 0 else f"{message_id}#{idx}"
             res = _execute_ledger_action(
@@ -597,18 +635,30 @@ def _execute_ledger_batch(
                 public_base_url,
                 owner_name,
                 force_text=True,
+                reply_context_id=reply_context_id,
             )
             if res and res.get("body"):
                 bodies.append(res["body"])
+                if res.get("attach_to_source_id"):
+                    attach_id = message_id
         if not bodies:
             return None
         combined = "\n\n───────────────\n\n".join(bodies)
         if incomplete_note:
             combined = f"{combined}\n\n💬 _{incomplete_note}_"
-        return {"kind": "text", "body": combined}
+        payload: dict[str, Any] = {"kind": "text", "body": combined}
+        if attach_id:
+            payload["attach_to_source_id"] = attach_id
+        return payload
 
     return _execute_ledger_action(
-        ledger, sender, entries[0], message_id, public_base_url, owner_name
+        ledger,
+        sender,
+        entries[0],
+        message_id,
+        public_base_url,
+        owner_name,
+        reply_context_id=reply_context_id,
     )
 
 
@@ -621,35 +671,60 @@ def _apply_edit_last(
     message_id: str,
     owner_name: Optional[str] = None,
     max_age_minutes: int = 15,
+    reply_context_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Edit the trader's most recent entry in 1 step (only within max_age_minutes)."""
-    last_tx = ledger.get_last_transaction(sender)
-    if last_tx is None:
-        if edit_entry.language == "en":
+    """Edit the trader's most recent entry (within 15m) OR any older entry when swiped-to-reply."""
+    explicit_swipe = bool(reply_context_id)
+    if reply_context_id:
+        all_ctx = ledger.find_transactions_by_context_id(
+            sender, reply_context_id, include_cancelled=True
+        )
+        if not all_ctx:
             return {
                 "kind": "text",
-                "body": "ℹ️ *Nothing to Edit*\n\nYou have no recent entry to update.",
+                "body": format_swipe_status("not_found", language=edit_entry.language),
             }
-        return {
-            "kind": "text",
-            "body": "ℹ️ *Babu abin gyarawa*\n\nBabu rubutun baya da za a gyara.",
-        }
+        active_ctx = [r for r in all_ctx if not r.is_cancelled]
+        if not active_ctx:
+            return {
+                "kind": "text",
+                "body": format_swipe_status("already_cancelled", language=edit_entry.language),
+            }
+        last_tx = active_ctx[-1]
+        if len(active_ctx) >= 2:
+            corr_lower = correction_text.lower()
+            for cand in active_ctx:
+                if cand.item and cand.item.lower() in corr_lower:
+                    last_tx = cand
+                    break
+    else:
+        last_tx = ledger.get_last_transaction(sender)
+        if last_tx is None:
+            if edit_entry.language == "en":
+                return {
+                    "kind": "text",
+                    "body": "ℹ️ *Nothing to Edit*\n\nYou have no recent entry to update.",
+                }
+            return {
+                "kind": "text",
+                "body": "ℹ️ *Babu abin gyarawa*\n\nBabu rubutun baya da za a gyara.",
+            }
 
-    # Safety guardrail: never silently overwrite an entry older than max_age_minutes (default 15m).
-    tx_created = last_tx.created_at
-    if tx_created is not None:
-        if tx_created.tzinfo is None:
-            tx_created = tx_created.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) - tx_created > timedelta(minutes=max_age_minutes):
-            return {
-                "kind": "text",
-                "body": format_edit_too_old(
-                    last_tx, max_age_minutes=max_age_minutes, language=edit_entry.language
-                ),
-            }
+        # Safety guardrail: never silently overwrite an entry older than max_age_minutes unless explicitly swiped!
+        tx_created = last_tx.created_at
+        if tx_created is not None:
+            if tx_created.tzinfo is None:
+                tx_created = tx_created.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - tx_created > timedelta(minutes=max_age_minutes):
+                return {
+                    "kind": "text",
+                    "body": format_edit_too_old(
+                        last_tx, max_age_minutes=max_age_minutes, language=edit_entry.language
+                    ),
+                }
 
     correction_prompt = (
-        "The trader wants to EDIT/CORRECT their most recent bookkeeping entry.\n"
+        "The trader wants to EDIT/CORRECT a bookkeeping entry.\n"
         f"PREVIOUS ENTRY: intent={last_tx.intent}, item={last_tx.item}, "
         f"quantity={last_tx.quantity}, unit={last_tx.unit}, "
         f"total_amount={last_tx.total_amount}, amount_paid={last_tx.amount_paid}, "
@@ -692,19 +767,26 @@ def _apply_edit_last(
                         language=edit_entry.language,
                     ),
                 }
-        ledger.undo_last(sender, batch=False)
+        ledger.undo_transaction_by_id(sender, last_tx.id)
+        # Preserve original timestamp when editing an older swiped entry so Yesterday stays in Yesterday!
+        orig_ts = last_tx.created_at if explicit_swipe else None
         new_res = ledger.record_entry(
-            sender, corrected, whatsapp_message_id=message_id, owner_name=owner_name
+            sender,
+            corrected,
+            whatsapp_message_id=message_id,
+            owner_name=owner_name,
+            created_at_override=orig_ts,
         )
         return {
             "kind": "text",
             "body": format_edit_confirmation(
                 last_tx, corrected, new_res, language=edit_entry.language
             ),
+            "attach_to_source_id": message_id,
         }
 
     # Safe fallback: remove the erroneous entry and ask them to re-send cleanly
-    undo_res = ledger.undo_last(sender, batch=False)
+    undo_res = ledger.undo_transaction_by_id(sender, last_tx.id)
     undo_body = format_undo_reply(undo_res, language=edit_entry.language)
     if edit_entry.language == "en":
         hint = "_Please send the corrected entry and I'll log it right away._"
@@ -723,6 +805,7 @@ async def process_incoming_message(
     message_id = msg.get("id")
     msg_type = msg.get("type")
     owner_name = msg.get("_profile_name")
+    reply_context_id = (msg.get("context") or {}).get("id")
 
     if not sender or not message_id:
         return
@@ -879,7 +962,7 @@ async def process_incoming_message(
                     e.customer_name,
                 )
 
-            # 1-step edit_last flow (e.g., 'Oh I made a mistake, it 15k each')
+            # 1-step edit_last flow (supports both recent edits AND swipe-to-reply on any older receipt!)
             edit_entry = next((e for e in entries if e.intent == "edit_last"), None)
             if edit_entry is not None:
                 if pending_draft:
@@ -894,6 +977,8 @@ async def process_incoming_message(
                     correction_text,
                     message_id,
                     owner_name,
+                    15,
+                    reply_context_id,
                 )
             else:
                 # Manage pending_draft memory cleanly (and auto-synthesize follow-up if Gemini omitted incomplete_note!)
@@ -945,6 +1030,7 @@ async def process_incoming_message(
                     public_base_url,
                     owner_name,
                     incomplete_note,
+                    reply_context_id,
                 )
 
             if reply:
@@ -958,9 +1044,21 @@ async def process_incoming_message(
                         reply_to_message_id=message_id,
                     )
                 else:
-                    await wa.send_text_message(
+                    wa_resp = await wa.send_text_message(
                         to=sender, body=reply["body"], reply_to_message_id=message_id
                     )
+                    source_id_to_link = reply.get("attach_to_source_id")
+                    if source_id_to_link and isinstance(wa_resp, dict):
+                        wa_msgs = wa_resp.get("messages")
+                        if isinstance(wa_msgs, list) and wa_msgs and isinstance(wa_msgs[0], dict):
+                            bot_msg_id = wa_msgs[0].get("id")
+                            if bot_msg_id:
+                                await asyncio.to_thread(
+                                    ledger.attach_bot_reply_id,
+                                    sender,
+                                    source_id_to_link,
+                                    bot_msg_id,
+                                )
 
     except Exception as exc:
         logger.exception("Failed processing message %s from %s: %s", message_id, sender, exc)
@@ -991,7 +1089,7 @@ def _detect_public_base_url(request: Request) -> Optional[str]:
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {"service": "Clerka", "status": "ok", "version": "0.7.0"}
+    return {"service": "Clerka", "status": "ok", "version": "0.8.0"}
 
 
 @app.get("/r/{debt_id}")
@@ -1085,7 +1183,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "clerka",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "whatsapp_configured": wa.is_configured,
         "database_backend": ledger.engine.dialect.name,
     }
