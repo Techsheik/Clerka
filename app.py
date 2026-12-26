@@ -630,7 +630,7 @@ def _apply_edit_last(
                         language=edit_entry.language,
                     ),
                 }
-        ledger.undo_last(sender)
+        ledger.undo_last(sender, batch=False)
         new_res = ledger.record_entry(
             sender, corrected, whatsapp_message_id=message_id, owner_name=owner_name
         )
@@ -642,7 +642,7 @@ def _apply_edit_last(
         }
 
     # Safe fallback: remove the erroneous entry and ask them to re-send cleanly
-    undo_res = ledger.undo_last(sender)
+    undo_res = ledger.undo_last(sender, batch=False)
     undo_body = format_undo_reply(undo_res, language=edit_entry.language)
     if edit_entry.language == "en":
         hint = "_Please send the corrected entry and I'll log it right away._"

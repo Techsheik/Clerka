@@ -155,6 +155,7 @@ class RecordResult:
 class UndoResult:
     cancelled: Optional[Transaction]
     customer_remaining_debt: Optional[int] = None
+    cancelled_batch: list[Transaction] = field(default_factory=list)
 
 
 @dataclass
@@ -603,8 +604,8 @@ class ClerkaLedger:
                 possible_duplicate_seconds=possible_dup_seconds,
             )
 
-    def undo_last(self, user_phone: str) -> UndoResult:
-        """Cancel the trader's most recent active transaction and roll back any debt change."""
+    def undo_last(self, user_phone: str, batch: bool = True) -> UndoResult:
+        """Cancel the trader's most recent active entry (or all entries from the same message when batch=True)."""
         with self.session_factory() as session:
             stmt = (
                 select(Transaction)
@@ -619,21 +620,45 @@ class ClerkaLedger:
             if tx is None:
                 return UndoResult(cancelled=None)
 
-            tx.is_cancelled = True
-            remaining_debt: Optional[int] = None
+            to_cancel: list[Transaction] = [tx]
+            if batch and tx.whatsapp_message_id:
+                base_msg_id = tx.whatsapp_message_id.split("#", 1)[0]
+                siblings = (
+                    session.execute(
+                        select(Transaction)
+                        .where(
+                            Transaction.user_phone == user_phone,
+                            Transaction.is_cancelled == False,  # noqa: E712
+                            (Transaction.whatsapp_message_id == base_msg_id)
+                            | (Transaction.whatsapp_message_id.like(f"{base_msg_id}#%")),
+                        )
+                        .order_by(Transaction.id)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if siblings:
+                    to_cancel = list(siblings)
 
-            if tx.intent == "sale" and tx.balance_owed > 0:
-                debtor_name = tx.customer_name or "Unknown Customer"
-                remaining_debt, _ = self._adjust_debt(
-                    session, user_phone, debtor_name, -tx.balance_owed
-                )
-            elif tx.intent == "debt_payment" and tx.amount_paid > 0 and tx.customer_name:
-                remaining_debt, _ = self._adjust_debt(
-                    session, user_phone, tx.customer_name, +tx.amount_paid
-                )
+            remaining_debt: Optional[int] = None
+            for item in to_cancel:
+                item.is_cancelled = True
+                if item.intent == "sale" and item.balance_owed > 0:
+                    debtor_name = item.customer_name or "Unknown Customer"
+                    remaining_debt, _ = self._adjust_debt(
+                        session, user_phone, debtor_name, -item.balance_owed
+                    )
+                elif item.intent == "debt_payment" and item.amount_paid > 0 and item.customer_name:
+                    remaining_debt, _ = self._adjust_debt(
+                        session, user_phone, item.customer_name, +item.amount_paid
+                    )
 
             session.commit()
-            return UndoResult(cancelled=tx, customer_remaining_debt=remaining_debt)
+            return UndoResult(
+                cancelled=to_cancel[-1],
+                customer_remaining_debt=remaining_debt,
+                cancelled_batch=to_cancel,
+            )
 
     def get_daily_summary(
         self,

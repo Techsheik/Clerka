@@ -650,7 +650,7 @@ def format_multi_entry_reply(
         if dup_hit is not None:
             lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
         else:
-            lines.extend(["", "_Reply *UNDO* to cancel the last entry._"])
+            lines.extend(["", "_Reply *UNDO* to cancel these entries._"])
     elif mode == "mixed":
         lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
         if any_low:
@@ -658,7 +658,7 @@ def format_multi_entry_reply(
         if dup_hit is not None:
             lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
         else:
-            lines.extend(["", "_Reply *SOKE* or *UNDO* to cancel the last entry._"])
+            lines.extend(["", "_Reply *SOKE* or *UNDO* to cancel these entries._"])
     else:
         lines.append(f"📊 *Cinikin yau:* {_naira(last_result.today_sales_total)}")
         if any_low:
@@ -666,7 +666,7 @@ def format_multi_entry_reply(
         if dup_hit is not None:
             lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
         else:
-            lines.extend(["", "_Aika *SOKE* idan kana son goge na karshe._"])
+            lines.extend(["", "_Aika *SOKE* idan kana son goge wadannan rubutun._"])
 
     return "\n".join(lines)
 
@@ -1000,27 +1000,47 @@ def format_single_debtor_status(
 
 
 def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
-    """Confirm exactly which transaction was undone (or inform if nothing to undo)."""
+    """Confirm which transaction(s) were undone (supports both single and multi-entry message batches)."""
     mode = _lang_mode(language)
-    tx = result.cancelled
-    if tx is None:
+    batch = result.cancelled_batch or ([result.cancelled] if result.cancelled else [])
+    if not batch:
         if mode == "en":
             return "ℹ️ *Nothing to Undo*\n\nYou have no recent entry to cancel."
         return "ℹ️ *Babu abin sokewa*\n\nBabu rubutun baya da za a goge."
 
-    label = _format_item_fields(tx.item, tx.quantity, tx.unit, mode)
-    if tx.intent == "debt_payment":
-        label = (
-            f"Biyan bashi ({tx.customer_name})"
-            if mode == "ha"
-            else f"Debt payment ({tx.customer_name})"
+    def _tx_label(t: object) -> str:
+        if getattr(t, "intent", None) == "debt_payment":
+            cust = getattr(t, "customer_name", None) or ("Kwastoma" if mode == "ha" else "Customer")
+            return f"Biyan bashi ({cust})" if mode == "ha" else f"Debt payment ({cust})"
+        return _format_item_fields(
+            getattr(t, "item", None),
+            getattr(t, "quantity", None),
+            getattr(t, "unit", None),
+            mode,
         )
+
+    if len(batch) >= 2:
+        count = len(batch)
+        if mode == "en":
+            lines = [f"↩️ *Last {count} Entries Cancelled*", ""]
+        elif mode == "mixed":
+            lines = [f"↩️ *{count} Entries Cancelled (An Soke)*", ""]
+        else:
+            lines = [f"↩️ *An Soke Rubutu {count} na Karshe*", ""]
+        for idx, t in enumerate(batch, start=1):
+            amt = int(getattr(t, "total_amount", 0) or getattr(t, "amount_paid", 0))
+            lines.append(f"{idx}. 🗑️ *{_tx_label(t)}* — {_naira(amt)}")
+        return "\n".join(lines)
+
+    tx = batch[0]
+    label = _tx_label(tx)
+    amt = int(tx.total_amount or tx.amount_paid)
 
     if mode == "en":
         lines = [
             "↩️ *Last Entry Cancelled*",
             "",
-            f"🗑️ *Removed:* {label} — {_naira(tx.total_amount)}",
+            f"🗑️ *Removed:* {label} — {_naira(amt)}",
         ]
         if result.customer_remaining_debt is not None and tx.customer_name:
             lines.append(
@@ -1032,7 +1052,7 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
         lines = [
             "↩️ *Cancelled (An Soke)*",
             "",
-            f"🗑️ *Removed:* {label} — {_naira(tx.total_amount)}",
+            f"🗑️ *Removed:* {label} — {_naira(amt)}",
         ]
         if result.customer_remaining_debt is not None and tx.customer_name:
             lines.append(
@@ -1043,7 +1063,7 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
     lines = [
         "↩️ *An Soke Rubutun Karshe*",
         "",
-        f"🗑️ *An goge:* {label} — {_naira(tx.total_amount)}",
+        f"🗑️ *An goge:* {label} — {_naira(amt)}",
     ]
     if result.customer_remaining_debt is not None and tx.customer_name:
         lines.append(

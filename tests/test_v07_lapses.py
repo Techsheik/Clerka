@@ -866,6 +866,69 @@ def test_11_three_minute_soft_duplicate_warning() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_12_undo_cancels_entire_multi_entry_message() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_undo_batch.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        tomato_and_maggi = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Tomato",
+                    total_amount=30000,
+                    amount_paid=30000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="I sold tomato for 30k with 4 packs of maggi, 1500 each",
+                ),
+                LedgerEntry(
+                    intent="sale",
+                    item="Maggi",
+                    quantity=4,
+                    unit="packs",
+                    total_amount=6000,
+                    amount_paid=6000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="I sold tomato for 30k with 4 packs of maggi, 1500 each",
+                ),
+            ]
+        )
+        brain = SequenceBrain([tomato_and_maggi, tomato_and_maggi])
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        # 1st send: logs 2 entries (₦36,000)
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "wamid.batch1", "I sold tomato for 30k with 4 packs of maggi, 1500 each")
+            )
+        )
+        # 2nd duplicate send: logs 2 entries (₦72,000) + soft duplicate warning
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "wamid.batch2", "I sold tomato for 30k with 4 packs of maggi, 1500 each")
+            )
+        )
+        assert "Heads up:" in wa.sent_texts[1]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 72000
+
+        # 1 UNDO removes BOTH duplicate entries from wamid.batch2 -> back to exact ₦36,000!
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.u1", "Undo")))
+        undo_body = wa.sent_texts[2]["body"]
+        assert "Last 2 Entries Cancelled" in undo_body
+        assert "Tomato" in undo_body
+        assert "Maggi (4 packs)" in undo_body
+        summary = ledger.get_daily_summary(phone)
+        assert summary.sales_count == 2
+        assert summary.total_sales == 36000
+        print("PASS: test_12_undo_cancels_entire_multi_entry_message")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -878,4 +941,5 @@ if __name__ == "__main__":
     test_9_nigerian_title_and_spelling_matching()
     test_10_synthesized_followup_and_partial_batch_draft()
     test_11_three_minute_soft_duplicate_warning()
-    print("\nALL 11 v0.7.0 TESTS PASSED!")
+    test_12_undo_cancels_entire_multi_entry_message()
+    print("\nALL 12 v0.7.0 TESTS PASSED!")
