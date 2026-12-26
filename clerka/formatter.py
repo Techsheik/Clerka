@@ -995,6 +995,46 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
     return "\n".join(lines)
 
 
+def synthesize_missing_price_question(entry: LedgerEntry) -> Optional[str]:
+    """Build a friendly price follow-up if Gemini parsed a ₦0 sale/expense but omitted incomplete_note."""
+    if entry.intent not in ("sale", "expense"):
+        return None
+    if entry.total_amount > 0 or entry.amount_paid > 0 or entry.balance_owed > 0:
+        return None
+    if not entry.item and not entry.customer_name:
+        return None
+
+    mode = _lang_mode(entry.language)
+    item_label = _format_item_fields(entry.item, entry.quantity, entry.unit, mode) if entry.item else None
+    who = entry.customer_name.strip() if entry.customer_name else None
+
+    if entry.intent == "expense":
+        target = item_label or ("that expense" if mode == "en" else "wannan kashe kudin")
+        if mode == "en":
+            return f"How much did you spend on {target}?"
+        if mode == "mixed":
+            return f"How much did you spend on {target}?"
+        return f"Nawa ka kashe a kan {target}?"
+
+    if item_label and who:
+        if mode == "en":
+            return f"How much was the {item_label} for {who}?"
+        if mode == "mixed":
+            return f"Nawa ne kudin {item_label} na {who}?"
+        return f"Nawa ne kudin {item_label} da {who} ya dauka?"
+    if item_label:
+        if mode == "en":
+            return f"How much was the {item_label}?"
+        if mode == "mixed":
+            return f"How much was the {item_label}?"
+        return f"Nawa ne kudin {item_label}?"
+    if mode == "en":
+        return f"How much did {who} collect?"
+    if mode == "mixed":
+        return f"How much did {who} collect?"
+    return f"Nawa ne kudin abin da {who} ya dauka?"
+
+
 def format_follow_up_question(question: str, language: str = "ha") -> str:
     """Clean, warm follow-up prompt when an entry is missing a price/detail (no 'Didn't Catch That')."""
     mode = _lang_mode(language)

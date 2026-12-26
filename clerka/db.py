@@ -148,11 +148,14 @@ def _ensure_user_columns(engine: Engine) -> None:
         ("pending_draft_at", ts_type),
     ]
 
+    missing_cols = [(name, col_def) for name, col_def in desired_columns if name not in existing_cols]
+    if not missing_cols:
+        return
+
     with engine.begin() as conn:
-        for col_name, col_def in desired_columns:
-            if col_name not in existing_cols:
-                conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
-        # Backfill NULL defaults for any rows created before Phase 4
+        for col_name, col_def in missing_cols:
+            conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
+        # Backfill NULL defaults only when migrating pre-Phase-4 rows
         conn.execute(text("UPDATE users SET status = 'trial' WHERE status IS NULL"))
         conn.execute(text("UPDATE users SET plan = 'trial' WHERE plan IS NULL"))
         conn.execute(
@@ -166,8 +169,12 @@ def _ensure_user_columns(engine: Engine) -> None:
 def init_db(database_url: Optional[str] = None) -> tuple[Engine, sessionmaker[Session]]:
     """Create SQLAlchemy engine, ensure tables & columns exist, and return (engine, SessionLocal)."""
     url = get_database_url(database_url)
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+    is_sqlite = url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {"connect_timeout": 15}
+    engine_kwargs: dict = {"connect_args": connect_args, "pool_pre_ping": True}
+    if not is_sqlite:
+        engine_kwargs["pool_recycle"] = 240
+    engine = create_engine(url, **engine_kwargs)
     Base.metadata.create_all(bind=engine)
     _ensure_user_columns(engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)

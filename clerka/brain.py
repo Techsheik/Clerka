@@ -100,11 +100,8 @@ class ClerkaBrain:
             except Exception as exc:
                 last_error = exc
                 err_str = f"{type(exc).__name__}: {exc}"
-                should_fallback = any(
-                    k in err_str
-                    for k in ("429", "RESOURCE_EXHAUSTED", "Timeout", "timed out", "503", "504")
-                )
-                if should_fallback and idx + 1 < len(models_to_try):
+                is_auth_error = any(k in err_str for k in ("401", "403", "API_KEY_INVALID"))
+                if not is_auth_error and idx + 1 < len(models_to_try):
                     continue
                 raise
 

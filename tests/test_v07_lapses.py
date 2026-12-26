@@ -697,6 +697,106 @@ def test_9_nigerian_title_and_spelling_matching() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_10_synthesized_followup_and_partial_batch_draft() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_synth.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        brain = SequenceBrain(
+            [
+                # Case A: 0-price credit sale where Gemini forgot incomplete_note
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="sale",
+                            item="Red oil",
+                            quantity=2,
+                            unit="gallons",
+                            total_amount=0,
+                            amount_paid=0,
+                            balance_owed=0,
+                            customer_name="Mallam Musa",
+                            language="en",
+                            confidence="high",
+                            transcript="Mallam Musa collected 2 gallons of red oil , and haven't paid",
+                        )
+                    ],
+                    incomplete_note=None,
+                ),
+                # Case B: Partial batch (Rice 100k logged + Red oil 2 gallons missing price)
+                LedgerBatch(
+                    entries=[
+                        LedgerEntry(
+                            intent="sale",
+                            item="Rice",
+                            quantity=2,
+                            unit="bags",
+                            total_amount=100000,
+                            amount_paid=100000,
+                            balance_owed=0,
+                            language="en",
+                            confidence="high",
+                            transcript="I sold 2 bags of rice at 50k each and Mallam Musa collected 2 gallons of red oil debt",
+                        ),
+                        LedgerEntry(
+                            intent="sale",
+                            item="Red oil",
+                            quantity=2,
+                            unit="gallons",
+                            total_amount=0,
+                            amount_paid=0,
+                            balance_owed=0,
+                            customer_name="Mallam Musa",
+                            payment_method="credit",
+                            language="en",
+                            confidence="high",
+                            transcript="Mallam Musa collected 2 gallons of red oil debt",
+                        ),
+                    ],
+                    incomplete_note="How much is the total amount for Mallam Musa's credit?",
+                ),
+            ]
+        )
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        # Case A: Never 'Didn't Catch That' — synthesizes clean question & saves draft!
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "m_s1", "Mallam Musa collected 2 gallons of red oil , and haven't paid")
+            )
+        )
+        assert len(wa.sent_texts) == 1
+        r1 = wa.sent_texts[0]["body"]
+        assert "Didn't Catch That" not in r1
+        assert "How much was the Red oil (2 gallons) for Mallam Musa?" in r1
+        assert ledger.get_active_pending_draft(phone) is not None
+
+        # Clear draft then test Case B
+        ledger.set_pending_draft(phone, None)
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(
+                    phone,
+                    "m_s2",
+                    "I sold 2 bags of rice today at the rate of 50k each , and Mallam Musa collected 2 gallons of red oil debt",
+                )
+            )
+        )
+        assert len(wa.sent_texts) == 2
+        r2 = wa.sent_texts[1]["body"]
+        assert "Sale Logged" in r2 and "₦100,000" in r2
+        assert "Mallam Musa" in r2
+        saved_draft = ledger.get_active_pending_draft(phone) or ""
+        assert "item=Red oil" in saved_draft
+        assert "quantity=2.0" in saved_draft
+        assert "unit=gallons" in saved_draft
+        assert "customer=Mallam Musa" in saved_draft
+        assert "unpaid credit" in saved_draft
+        print("PASS: test_10_synthesized_followup_and_partial_batch_draft")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -707,4 +807,5 @@ if __name__ == "__main__":
     test_7_edit_last_rejects_old_entry()
     test_8_itemized_list_capped_at_15_most_recent()
     test_9_nigerian_title_and_spelling_matching()
-    print("\nALL 9 v0.7.0 TESTS PASSED!")
+    test_10_synthesized_followup_and_partial_batch_draft()
+    print("\nALL 10 v0.7.0 TESTS PASSED!")

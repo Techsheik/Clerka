@@ -35,6 +35,7 @@ from clerka.formatter import (
     format_undo_reply,
     format_welcome_message,
     format_whatsapp_reply,
+    synthesize_missing_price_question,
 )
 from clerka.ledger import ClerkaLedger
 from clerka.schema import LedgerEntry
@@ -833,20 +834,43 @@ async def process_incoming_message(
                     owner_name,
                 )
             else:
-                # Manage pending_draft memory cleanly
+                # Manage pending_draft memory cleanly (and auto-synthesize follow-up if Gemini omitted incomplete_note!)
                 meaningful = [e for e in entries if _is_meaningful_entry(e)]
+                unlogged_missing_price = [
+                    e
+                    for e in entries
+                    if e.intent in ("sale", "expense")
+                    and e.total_amount == 0
+                    and e.amount_paid == 0
+                    and e.balance_owed == 0
+                    and (e.item or e.customer_name)
+                ]
+                if not incomplete_note and unlogged_missing_price:
+                    incomplete_note = synthesize_missing_price_question(unlogged_missing_price[0])
+
                 raw_source = text_body if msg_type == "text" else (entries[0].transcript or "")
                 if incomplete_note:
                     if not meaningful:
                         new_draft = f"{pending_draft} | {raw_source}" if pending_draft else raw_source
                         await asyncio.to_thread(ledger.set_pending_draft, sender, new_draft)
                     else:
-                        # Some entries already logged; only remember the remaining unlogged follow-up!
-                        await asyncio.to_thread(
-                            ledger.set_pending_draft,
-                            sender,
-                            f"Unlogged item still needing details (Clerka asked: {incomplete_note})",
-                        )
+                        # Some entries already logged; save exact details of ONLY the unlogged item(s)
+                        if unlogged_missing_price:
+                            u = unlogged_missing_price[0]
+                            credit_hint = " (unpaid credit / bashi, amount_paid=0)" if (
+                                u.payment_method == "credit"
+                                or any(w in raw_source.lower() for w in ("debt", "bashi", "credit", "haven't paid", "not paid", "unpaid"))
+                            ) else ""
+                            draft_summary = (
+                                f"Unlogged {u.intent}{credit_hint}: item={u.item}, "
+                                f"quantity={u.quantity}, unit={u.unit}, customer={u.customer_name} "
+                                f"(missing price). Clerka asked: {incomplete_note}"
+                            )
+                        else:
+                            draft_summary = (
+                                f"Unlogged item still needing details (Clerka asked: {incomplete_note})"
+                            )
+                        await asyncio.to_thread(ledger.set_pending_draft, sender, draft_summary)
                 elif pending_draft:
                     await asyncio.to_thread(ledger.set_pending_draft, sender, None)
 
