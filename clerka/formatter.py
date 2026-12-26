@@ -66,6 +66,22 @@ def _low_confidence_warning(mode: str) -> str:
     return "⚠️ _Muryar ba ta fito sosai ba — don Allah tabbatar da kudin!_"
 
 
+def _duplicate_warning(seconds_ago: int, intent: str, mode: str) -> str:
+    """Soft warning when an identical entry was already logged within the last 3 minutes."""
+    mins = seconds_ago // 60
+    if mode == "en":
+        when = "just now" if mins == 0 else ("1 minute ago" if mins == 1 else f"{mins} minutes ago")
+        kind = {"sale": "sale", "expense": "expense", "debt_payment": "payment"}.get(intent, "entry")
+        return f"⚠️ *Heads up:* You logged this exact same {kind} {when}. Reply *UNDO* if this was a mistake."
+    if mode == "mixed":
+        when = "just now" if mins == 0 else ("1 minute ago" if mins == 1 else f"{mins} minutes ago")
+        kind = {"sale": "sale", "expense": "expense", "debt_payment": "payment"}.get(intent, "entry")
+        return f"⚠️ *Heads up:* Ka riga ka rubuta this exact {kind} {when}. Reply *SOKE* or *UNDO* if kuskure ne."
+    when = "yanzu-yanzu" if mins == 0 else f"minti {mins} da ya wuce"
+    kind = {"sale": "ciniki", "expense": "kashe kudi", "debt_payment": "biyan bashi"}.get(intent, "rubutu")
+    return f"⚠️ *Lura:* Ka riga ka rubuta irin wannan {kind} {when}. Aika *SOKE* idan kuskure ne."
+
+
 def build_debt_reminder_link(debtor: DebtorItem, language: str = "ha") -> str:
     """Create a free clickable wa.me link pre-filled with a polite reminder matching language."""
     mode = _lang_mode(language)
@@ -361,7 +377,10 @@ def format_whatsapp_reply(
                 lines.append(f"📊 *Today's sales:* {_naira(record_result.today_sales_total)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
         if mode == "mixed":
@@ -391,7 +410,10 @@ def format_whatsapp_reply(
                 lines.append(f"📊 *Today's sales:* {_naira(record_result.today_sales_total)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
         lines = [
@@ -420,7 +442,10 @@ def format_whatsapp_reply(
             lines.append(f"📊 *Cinikin yau:* {_naira(record_result.today_sales_total)}")
         if entry.confidence == "low":
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
+        if record_result and record_result.possible_duplicate_seconds is not None:
+            lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+        else:
+            lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
     if entry.intent == "expense":
@@ -435,7 +460,10 @@ def format_whatsapp_reply(
                 lines.append(f"📊 *Today's expenses:* {_naira(record_result.today_expenses_total)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
         if mode == "mixed":
@@ -449,7 +477,10 @@ def format_whatsapp_reply(
                 lines.append(f"📊 *Today's expenses:* {_naira(record_result.today_expenses_total)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
         lines = [
@@ -462,7 +493,10 @@ def format_whatsapp_reply(
             lines.append(f"📊 *Kashe kudin yau:* {_naira(record_result.today_expenses_total)}")
         if entry.confidence == "low":
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
+        if record_result and record_result.possible_duplicate_seconds is not None:
+            lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+        else:
+            lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
     if entry.intent == "debt_payment":
@@ -486,7 +520,10 @@ def format_whatsapp_reply(
                     lines.append(f"📌 *Remaining balance:* {_naira(remaining)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *UNDO* if wrong._"])
             return "\n".join(lines)
 
         if mode == "mixed":
@@ -503,7 +540,10 @@ def format_whatsapp_reply(
                     lines.append(f"📌 *Remaining bashi:* {_naira(remaining)}")
             if entry.confidence == "low":
                 lines.extend(["", _low_confidence_warning(mode)])
-            lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
+            if record_result and record_result.possible_duplicate_seconds is not None:
+                lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+            else:
+                lines.extend(["", "_Reply *SOKE* or *UNDO* if wrong._"])
             return "\n".join(lines)
 
         lines = [
@@ -519,7 +559,10 @@ def format_whatsapp_reply(
                 lines.append(f"📌 *Ragowar bashi:* {_naira(remaining)}")
         if entry.confidence == "low":
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
+        if record_result and record_result.possible_duplicate_seconds is not None:
+            lines.extend(["", _duplicate_warning(record_result.possible_duplicate_seconds, entry.intent, mode)])
+        else:
+            lines.extend(["", "_Aika da kalmar *SOKE* idan kuskure ne._"])
         return "\n".join(lines)
 
     if entry.intent == "undo":
@@ -595,21 +638,35 @@ def format_multi_entry_reply(
         lines.append(f"💬 _{incomplete_note}_")
         lines.append("")
 
+    dup_hit = next(
+        ((e, r.possible_duplicate_seconds) for e, r in items if r.possible_duplicate_seconds is not None),
+        None,
+    )
+
     if mode == "en":
         lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
         if any_low:
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Reply *UNDO* to cancel the last entry._"])
+        if dup_hit is not None:
+            lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
+        else:
+            lines.extend(["", "_Reply *UNDO* to cancel the last entry._"])
     elif mode == "mixed":
         lines.append(f"📊 *Today's sales:* {_naira(last_result.today_sales_total)}")
         if any_low:
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Reply *SOKE* or *UNDO* to cancel the last entry._"])
+        if dup_hit is not None:
+            lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
+        else:
+            lines.extend(["", "_Reply *SOKE* or *UNDO* to cancel the last entry._"])
     else:
         lines.append(f"📊 *Cinikin yau:* {_naira(last_result.today_sales_total)}")
         if any_low:
             lines.extend(["", _low_confidence_warning(mode)])
-        lines.extend(["", "_Aika *SOKE* idan kana son goge na karshe._"])
+        if dup_hit is not None:
+            lines.extend(["", _duplicate_warning(dup_hit[1], dup_hit[0].intent, mode)])
+        else:
+            lines.extend(["", "_Aika *SOKE* idan kana son goge na karshe._"])
 
     return "\n".join(lines)
 

@@ -797,6 +797,75 @@ def test_10_synthesized_followup_and_partial_batch_draft() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_11_three_minute_soft_duplicate_warning() -> None:
+    from datetime import datetime, timedelta, timezone
+    from clerka.db import Transaction
+    from clerka.formatter import format_whatsapp_reply
+
+    tmp_db = ROOT / "tests" / "_tmp_v07_dup.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        if tmp_db.exists():
+            tmp_db.unlink()
+        ledger = ClerkaLedger(database_url=f"sqlite:///{tmp_db}")
+        phone = "2347081127005"
+
+        sale_rice = LedgerEntry(
+            intent="sale",
+            item="Rice",
+            quantity=2,
+            unit="bags",
+            total_amount=100000,
+            amount_paid=100000,
+            balance_owed=0,
+            language="en",
+            confidence="high",
+            transcript="Sold 2 bags of rice 50k each",
+        )
+
+        # 1. First sale -> NO duplicate warning
+        r1 = ledger.record_entry(phone, sale_rice, whatsapp_message_id="m_dup1")
+        assert r1.possible_duplicate_seconds is None
+        msg1 = format_whatsapp_reply(sale_rice, r1)
+        assert "Heads up" not in msg1
+
+        # 2. Identical sale logged immediately -> STILL logged + soft warning!
+        r2 = ledger.record_entry(phone, sale_rice, whatsapp_message_id="m_dup2")
+        assert r2.possible_duplicate_seconds is not None
+        assert r2.today_sales_total == 200000
+        msg2 = format_whatsapp_reply(sale_rice, r2)
+        assert "Heads up:" in msg2
+        assert "Reply *UNDO* if this was a mistake." in msg2
+
+        # 3. Same item/amount for a DIFFERENT customer -> NO false warning
+        sale_musa = sale_rice.model_copy(
+            update={"amount_paid": 0, "balance_owed": 100000, "customer_name": "Mallam Musa"}
+        )
+        sale_haruna = sale_rice.model_copy(
+            update={"amount_paid": 0, "balance_owed": 100000, "customer_name": "Malam Haruna"}
+        )
+        r3 = ledger.record_entry(phone, sale_musa, whatsapp_message_id="m_dup3")
+        assert r3.possible_duplicate_seconds is None
+        r4 = ledger.record_entry(phone, sale_haruna, whatsapp_message_id="m_dup4")
+        assert r4.possible_duplicate_seconds is None
+
+        # 4. Cancelled entry does NOT trigger a false warning if re-logged
+        ledger.undo_last(phone)  # cancels Malam Haruna's entry
+        r5 = ledger.record_entry(phone, sale_haruna, whatsapp_message_id="m_dup5")
+        assert r5.possible_duplicate_seconds is None
+
+        # 5. Entry older than 3 minutes does NOT trigger warning
+        with ledger.session_factory() as session:
+            for tx in session.query(Transaction).all():
+                tx.created_at = datetime.now(timezone.utc) - timedelta(minutes=4)
+            session.commit()
+        r6 = ledger.record_entry(phone, sale_rice, whatsapp_message_id="m_dup6")
+        assert r6.possible_duplicate_seconds is None
+        print("PASS: test_11_three_minute_soft_duplicate_warning")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -808,4 +877,5 @@ if __name__ == "__main__":
     test_8_itemized_list_capped_at_15_most_recent()
     test_9_nigerian_title_and_spelling_matching()
     test_10_synthesized_followup_and_partial_batch_draft()
-    print("\nALL 10 v0.7.0 TESTS PASSED!")
+    test_11_three_minute_soft_duplicate_warning()
+    print("\nALL 11 v0.7.0 TESTS PASSED!")

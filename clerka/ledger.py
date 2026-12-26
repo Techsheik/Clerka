@@ -148,6 +148,7 @@ class RecordResult:
     customer_remaining_debt: Optional[int] = None
     matched_customer_name: Optional[str] = None
     already_processed: bool = False
+    possible_duplicate_seconds: Optional[int] = None
 
 
 @dataclass
@@ -522,6 +523,41 @@ class ClerkaLedger:
             if user.onboarding_step == "awaiting_shop_name":
                 user.onboarding_step = "completed"
 
+            # 3-minute soft duplicate check (before inserting the new row, active entries only)
+            now_utc = datetime.now(timezone.utc)
+            dup_cutoff = now_utc - timedelta(minutes=3)
+            recent_rows = (
+                session.execute(
+                    select(Transaction)
+                    .where(
+                        Transaction.user_phone == user_phone,
+                        Transaction.is_cancelled == False,  # noqa: E712
+                        Transaction.intent == entry.intent,
+                        Transaction.total_amount == entry.total_amount,
+                        Transaction.amount_paid == entry.amount_paid,
+                        Transaction.balance_owed == entry.balance_owed,
+                        Transaction.created_at >= dup_cutoff,
+                    )
+                    .order_by(desc(Transaction.id))
+                )
+                .scalars()
+                .all()
+            )
+            entry_item_norm = (entry.item or "").strip().lower()
+            entry_cust_canon = canonical_customer_name(entry.customer_name or "")
+            possible_dup_seconds: Optional[int] = None
+            for prev in recent_rows:
+                prev_item_norm = (prev.item or "").strip().lower()
+                prev_cust_canon = canonical_customer_name(prev.customer_name or "")
+                if prev_item_norm == entry_item_norm and prev_cust_canon == entry_cust_canon:
+                    prev_dt = prev.created_at
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                    elapsed = int((now_utc - prev_dt).total_seconds())
+                    if 0 <= elapsed <= 180:
+                        possible_dup_seconds = max(1, elapsed)
+                        break
+
             tx = Transaction(
                 user_phone=user_phone,
                 whatsapp_message_id=whatsapp_message_id,
@@ -536,7 +572,7 @@ class ClerkaLedger:
                 payment_method=entry.effective_payment_channel,
                 language=entry.language,
                 transcript=entry.transcript,
-                created_at=datetime.now(timezone.utc),
+                created_at=now_utc,
             )
             session.add(tx)
             session.flush()
@@ -564,6 +600,7 @@ class ClerkaLedger:
                 today_expenses_total=expenses_total,
                 customer_remaining_debt=remaining_debt,
                 matched_customer_name=matched_name,
+                possible_duplicate_seconds=possible_dup_seconds,
             )
 
     def undo_last(self, user_phone: str) -> UndoResult:
