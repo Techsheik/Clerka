@@ -156,6 +156,7 @@ class UndoResult:
     cancelled: Optional[Transaction]
     customer_remaining_debt: Optional[int] = None
     cancelled_batch: list[Transaction] = field(default_factory=list)
+    today_sales_total: Optional[int] = None
 
 
 @dataclass
@@ -653,11 +654,117 @@ class ClerkaLedger:
                         session, user_phone, item.customer_name, +item.amount_paid
                     )
 
+            session.flush()
+            sales_total, _ = self._compute_today_totals(session, user_phone)
             session.commit()
             return UndoResult(
                 cancelled=to_cancel[-1],
                 customer_remaining_debt=remaining_debt,
                 cancelled_batch=to_cancel,
+                today_sales_total=sales_total,
+            )
+
+    def undo_specific(
+        self,
+        user_phone: str,
+        target_index: Optional[int] = None,
+        target_item: Optional[str] = None,
+        target_customer: Optional[str] = None,
+    ) -> UndoResult:
+        """Cancel ONE specific entry by 1-based batch index (e.g. 'Undo 2') or item/customer name ('Undo Maggi')."""
+        with self.session_factory() as session:
+            target: Optional[Transaction] = None
+
+            if target_index is not None and target_index >= 1:
+                latest = (
+                    session.execute(
+                        select(Transaction)
+                        .where(
+                            Transaction.user_phone == user_phone,
+                            Transaction.is_cancelled == False,  # noqa: E712
+                        )
+                        .order_by(desc(Transaction.id))
+                        .limit(1)
+                    )
+                    .scalar_one_or_none()
+                )
+                if latest is not None:
+                    if latest.whatsapp_message_id:
+                        base_msg_id = latest.whatsapp_message_id.split("#", 1)[0]
+                        batch_rows = (
+                            session.execute(
+                                select(Transaction)
+                                .where(
+                                    Transaction.user_phone == user_phone,
+                                    Transaction.is_cancelled == False,  # noqa: E712
+                                    (Transaction.whatsapp_message_id == base_msg_id)
+                                    | (Transaction.whatsapp_message_id.like(f"{base_msg_id}#%")),
+                                )
+                                .order_by(Transaction.id)
+                            )
+                            .scalars()
+                            .all()
+                        )
+                    else:
+                        batch_rows = [latest]
+                    if 1 <= target_index <= len(batch_rows):
+                        target = batch_rows[target_index - 1]
+
+            elif target_item or target_customer:
+                recent_rows = (
+                    session.execute(
+                        select(Transaction)
+                        .where(
+                            Transaction.user_phone == user_phone,
+                            Transaction.is_cancelled == False,  # noqa: E712
+                        )
+                        .order_by(desc(Transaction.id))
+                        .limit(20)
+                    )
+                    .scalars()
+                    .all()
+                )
+                item_q = " ".join((target_item or "").strip().lower().split())
+                cust_q = canonical_customer_name(target_customer or "")
+                for row in recent_rows:
+                    row_item = " ".join((row.item or "").strip().lower().split())
+                    row_cust = canonical_customer_name(row.customer_name or "")
+                    item_ok = (
+                        not item_q
+                        or (row_item and (item_q in row_item or row_item in item_q))
+                        or (not cust_q and row_cust and (canonical_customer_name(item_q) in row_cust or row_cust in canonical_customer_name(item_q)))
+                    )
+                    cust_ok = (
+                        not cust_q
+                        or (row_cust and (cust_q in row_cust or row_cust in cust_q))
+                    )
+                    if item_ok and cust_ok:
+                        target = row
+                        break
+
+            if target is None:
+                return UndoResult(cancelled=None)
+
+            target.is_cancelled = True
+            remaining_debt: Optional[int] = None
+            if target.intent == "sale" and target.balance_owed > 0:
+                debtor_name = target.customer_name or "Unknown Customer"
+                remaining_debt, _ = self._adjust_debt(
+                    session, user_phone, debtor_name, -target.balance_owed
+                )
+            elif target.intent == "debt_payment" and target.amount_paid > 0 and target.customer_name:
+                remaining_debt, _ = self._adjust_debt(
+                    session, user_phone, target.customer_name, +target.amount_paid
+                )
+
+            session.flush()
+            sales_total, _ = self._compute_today_totals(session, user_phone)
+            session.commit()
+            return UndoResult(
+                cancelled=target,
+                customer_remaining_debt=remaining_debt,
+                cancelled_batch=[target],
+                today_sales_total=sales_total,
             )
 
     def get_daily_summary(

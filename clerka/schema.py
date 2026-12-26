@@ -102,6 +102,10 @@ class LedgerEntry(BaseModel):
         default=False,
         description="For 'query_summary' only: set True when the trader asks WHAT was sold/bought, asks for the itemized list, or asks for prices/breakdown (e.g. 'What did they buy yesterday?', 'Give me the list of what I sold today and their prices'). False for a short totals-only summary.",
     )
+    undo_index: Optional[int] = Field(
+        default=None,
+        description="For 'undo' only: optional 1-based item number if the trader cancels one numbered entry from a multi-entry message (e.g. 'Undo 2', 'Cancel number 1', 'Soke na biyu' -> 2). Leave null for full undo.",
+    )
     language: LanguageCode = Field(
         description="Primary language spoken: 'ha' (Hausa), 'en' (English), 'pcm' (Nigerian Pidgin), or 'mixed' (Hausa/English code-switching)."
     )

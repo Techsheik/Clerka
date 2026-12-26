@@ -35,7 +35,7 @@ Key Hausa bookkeeping phrases:
       - "this_month": "Wannan watan nawa na samu?", "This month summary", "Monthly report", "Lissafin wata"
   - "query_debtors": "Su waye ke da bashi?", "Debtors", "Who owes me?", "Who is owing us?", "Masu bashi", OR any question checking a specific customer's debt ("Has Malam Bala paid?", "Nawa Malam Bala yake bi?") — set customer_name when asking about a specific person, or null when asking for everyone.
 - SEND REMINDER ("send_reminder"): If the trader asks Clerka to send debt reminders ("Send reminder to them", "Remind them", "Remind Malam Haruna", "Aika musu tunatarwa") -> intent="send_reminder", set customer_name if they named a specific person or null for all debtors.
-- UNDO ("undo"): Pure cancellation with NO corrected value ("undo", "cancel", "soke", "goge", "goge shi", "soke shi", "delete last").
+- UNDO ("undo"): Pure cancellation with NO corrected value ("undo", "cancel", "soke", "goge", "goge shi", "soke shi", "delete last"). If the trader cancels ONE specific item from a recent or multi-entry log (e.g., "Undo Maggi", "Remove the tomato", "Cancel number 2", "Soke Maggi", "Goge na biyu"), set `intent="undo"` AND populate `item` (e.g., "Maggi"), `customer_name` (if named), or `undo_index` (1-based integer like 1 or 2). Leave those null for a full undo of the last message.
 - EDIT LAST ("edit_last"): When the trader says they made a mistake AND gives a correction for the previous entry (e.g., "Oh I made a mistake, it's 15k each", "Sorry it was 28,000 not 25,000", "Kuskure ne, dubu goma sha biyar kowanne ne", "Actually he paid 30k") -> intent="edit_last" (do NOT use "undo" when they provide the new price/correction!).
 
 ### Common Northern Nigerian Market Vocabulary (Watch for Phonetic Lookalikes!)

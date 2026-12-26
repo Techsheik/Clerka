@@ -999,11 +999,30 @@ def format_single_debtor_status(
     return "\n".join(lines)
 
 
-def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
-    """Confirm which transaction(s) were undone (supports both single and multi-entry message batches)."""
+def format_undo_reply(
+    result: UndoResult,
+    language: str = "ha",
+    missing_target: Optional[str] = None,
+) -> str:
+    """Confirm which transaction(s) were undone (supports single, targeted, and multi-entry batches)."""
     mode = _lang_mode(language)
     batch = result.cancelled_batch or ([result.cancelled] if result.cancelled else [])
     if not batch:
+        if missing_target:
+            if mode == "en":
+                return (
+                    "ℹ️ *Entry Not Found*\n\n"
+                    f"I couldn't find a recent entry matching *{missing_target}* to cancel."
+                )
+            if mode == "mixed":
+                return (
+                    "ℹ️ *Entry Not Found*\n\n"
+                    f"Ban samu rubutun kwanan nan matching *{missing_target}* da za a soke ba."
+                )
+            return (
+                "ℹ️ *Ba a Samu Rubutun Ba*\n\n"
+                f"Ban samu rubutun kwanan nan mai suna *{missing_target}* da za a goge ba."
+            )
         if mode == "en":
             return "ℹ️ *Nothing to Undo*\n\nYou have no recent entry to cancel."
         return "ℹ️ *Babu abin sokewa*\n\nBabu rubutun baya da za a goge."
@@ -1019,6 +1038,8 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
             mode,
         )
 
+    had_sale = any(getattr(t, "intent", None) == "sale" for t in batch)
+
     if len(batch) >= 2:
         count = len(batch)
         if mode == "en":
@@ -1030,6 +1051,9 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
         for idx, t in enumerate(batch, start=1):
             amt = int(getattr(t, "total_amount", 0) or getattr(t, "amount_paid", 0))
             lines.append(f"{idx}. 🗑️ *{_tx_label(t)}* — {_naira(amt)}")
+        if had_sale and result.today_sales_total is not None:
+            sales_lbl = "Today's sales" if mode in ("en", "mixed") else "Cinikin yau"
+            lines.extend(["", f"📊 *{sales_lbl}:* {_naira(result.today_sales_total)}"])
         return "\n".join(lines)
 
     tx = batch[0]
@@ -1038,7 +1062,7 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
 
     if mode == "en":
         lines = [
-            "↩️ *Last Entry Cancelled*",
+            "↩️ *Entry Cancelled*",
             "",
             f"🗑️ *Removed:* {label} — {_naira(amt)}",
         ]
@@ -1046,6 +1070,8 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
             lines.append(
                 f"📌 *{tx.customer_name}'s updated balance:* {_naira(result.customer_remaining_debt)}"
             )
+        if had_sale and result.today_sales_total is not None:
+            lines.append(f"📊 *Today's sales:* {_naira(result.today_sales_total)}")
         return "\n".join(lines)
 
     if mode == "mixed":
@@ -1058,10 +1084,12 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
             lines.append(
                 f"📌 *{tx.customer_name}'s updated bashi:* {_naira(result.customer_remaining_debt)}"
             )
+        if had_sale and result.today_sales_total is not None:
+            lines.append(f"📊 *Today's sales:* {_naira(result.today_sales_total)}")
         return "\n".join(lines)
 
     lines = [
-        "↩️ *An Soke Rubutun Karshe*",
+        "↩️ *An Soke Rubutu*",
         "",
         f"🗑️ *An goge:* {label} — {_naira(amt)}",
     ]
@@ -1069,6 +1097,8 @@ def format_undo_reply(result: UndoResult, language: str = "ha") -> str:
         lines.append(
             f"📌 *Sabon bashin {tx.customer_name}:* {_naira(result.customer_remaining_debt)}"
         )
+    if had_sale and result.today_sales_total is not None:
+        lines.append(f"📊 *Cinikin yau:* {_naira(result.today_sales_total)}")
     return "\n".join(lines)
 
 

@@ -929,6 +929,75 @@ def test_12_undo_cancels_entire_multi_entry_message() -> None:
         _cleanup(ledger, tmp_db)
 
 
+def test_13_targeted_single_item_undo() -> None:
+    tmp_db = ROOT / "tests" / "_tmp_v07_undo_one.db"
+    ledger: Optional[ClerkaLedger] = None
+    try:
+        tomato_and_maggi = LedgerBatch(
+            entries=[
+                LedgerEntry(
+                    intent="sale",
+                    item="Tomato",
+                    total_amount=30000,
+                    amount_paid=30000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="I sold tomato for 30k with 4 packs of maggi, 1500 each",
+                ),
+                LedgerEntry(
+                    intent="sale",
+                    item="Maggi",
+                    quantity=4,
+                    unit="packs",
+                    total_amount=6000,
+                    amount_paid=6000,
+                    balance_owed=0,
+                    language="en",
+                    confidence="high",
+                    transcript="I sold tomato for 30k with 4 packs of maggi, 1500 each",
+                ),
+            ]
+        )
+        brain = SequenceBrain([tomato_and_maggi, tomato_and_maggi])
+        ledger, wa = _setup_env(tmp_db, brain)
+        phone = "2347081127005"
+
+        # 1. Log 2 entries -> Undo ONLY item #2 ('Undo 2') -> keeps Tomato (₦30,000), removes Maggi!
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "wamid.t1", "I sold tomato for 30k with 4 packs of maggi, 1500 each")
+            )
+        )
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.u2", "Undo 2")))
+        body_u2 = wa.sent_texts[1]["body"]
+        assert "Entry Cancelled" in body_u2
+        assert "Maggi (4 packs)" in body_u2
+        assert "₦30,000" in body_u2
+        s1 = ledger.get_daily_summary(phone)
+        assert s1.sales_count == 1 and s1.total_sales == 30000
+
+        # 2. Log 2 more entries -> 'Undo tomato' removes ONLY Tomato, keeps Maggi (₦6,000)!
+        asyncio.run(
+            clerka_app.process_incoming_message(
+                _text_msg(phone, "wamid.t2", "I sold tomato for 30k with 4 packs of maggi, 1500 each")
+            )
+        )
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.ut", "Undo tomato")))
+        body_ut = wa.sent_texts[3]["body"]
+        assert "Removed:* Tomato — ₦30,000" in body_ut
+        s2 = ledger.get_daily_summary(phone)
+        assert s2.sales_count == 2 and s2.total_sales == 36000
+
+        # 3. Non-existent target ('Undo banana') -> Entry Not Found, does NOT delete anything!
+        asyncio.run(clerka_app.process_incoming_message(_text_msg(phone, "wamid.ub", "Undo banana")))
+        assert "Entry Not Found" in wa.sent_texts[4]["body"]
+        assert ledger.get_daily_summary(phone).total_sales == 36000
+        print("PASS: test_13_targeted_single_item_undo")
+    finally:
+        _cleanup(ledger, tmp_db)
+
+
 if __name__ == "__main__":
     test_1_itemized_summary()
     test_2_multi_query_single_reply()
@@ -942,4 +1011,5 @@ if __name__ == "__main__":
     test_10_synthesized_followup_and_partial_batch_draft()
     test_11_three_minute_soft_duplicate_warning()
     test_12_undo_cancels_entire_multi_entry_message()
-    print("\nALL 12 v0.7.0 TESTS PASSED!")
+    test_13_targeted_single_item_undo()
+    print("\nALL 13 v0.7.0 TESTS PASSED!")

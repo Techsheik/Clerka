@@ -192,11 +192,55 @@ def extract_incoming_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return messages
 
 
+_GENERIC_UNDO_TARGETS = {
+    "last",
+    "last entry",
+    "last one",
+    "that",
+    "it",
+    "all",
+    "both",
+    "everything",
+    "na karshe",
+    "duka",
+}
+
+
 def _match_text_shortcut(text_body: str, default_lang: str) -> Optional[LedgerEntry]:
     lowered = " ".join(text_body.strip().lower().split())
     if lowered in _UNDO_WORDS:
         lang = "ha" if lowered in {"soke", "goge"} else "en"
         return LedgerEntry(intent="undo", transcript=text_body, language=lang, confidence="high")
+
+    # Targeted undo shortcuts: 'undo 2', 'soke 1', 'undo maggi', 'remove tomato', 'goge maggi'
+    m_undo = re.match(r"^(undo|soke|goge|cancel|remove|delete)\s+(.+)$", lowered)
+    if m_undo:
+        verb, rest = m_undo.group(1), m_undo.group(2).strip()
+        lang = "ha" if verb in {"soke", "goge"} else "en"
+        if rest in _GENERIC_UNDO_TARGETS:
+            return LedgerEntry(intent="undo", transcript=text_body, language=lang, confidence="high")
+        m_num = re.match(r"^(?:#|number\s+|no\.?\s+|item\s+|entry\s+)?(\d+)$", rest)
+        if m_num:
+            idx = int(m_num.group(1))
+            if 1 <= idx <= 20:
+                return LedgerEntry(
+                    intent="undo",
+                    undo_index=idx,
+                    transcript=text_body,
+                    language=lang,
+                    confidence="high",
+                )
+        # Clean leading 'the ' and match 1-4 word item/customer targets (0 AI tokens!)
+        cleaned_target = re.sub(r"^(?:the|my)\s+", "", rest).strip()
+        if cleaned_target and len(cleaned_target.split()) <= 4 and not any(ch.isdigit() for ch in cleaned_target):
+            return LedgerEntry(
+                intent="undo",
+                item=cleaned_target,
+                transcript=text_body,
+                language=lang,
+                confidence="high",
+            )
+
     if lowered in _SUMMARY_WORDS:
         lang = (
             "ha"
@@ -317,7 +361,25 @@ def _execute_ledger_action(
         return {"kind": "text", "body": format_whatsapp_reply(entry, record_result=result)}
 
     if entry.intent == "undo":
-        undo_res = ledger.undo_last(sender)
+        if entry.undo_index is not None or entry.item or entry.customer_name:
+            undo_res = ledger.undo_specific(
+                sender,
+                target_index=entry.undo_index,
+                target_item=entry.item,
+                target_customer=entry.customer_name,
+            )
+            missing_lbl = (
+                f"#{entry.undo_index}"
+                if entry.undo_index is not None
+                else (entry.item or entry.customer_name)
+            )
+            return {
+                "kind": "text",
+                "body": format_undo_reply(
+                    undo_res, language=entry.language, missing_target=missing_lbl
+                ),
+            }
+        undo_res = ledger.undo_last(sender, batch=True)
         return {"kind": "text", "body": format_undo_reply(undo_res, language=entry.language)}
 
     if entry.intent == "query_summary":
